@@ -16,7 +16,7 @@
     <material name="grid_mat" texture="grid_tex" texrepeat="8 8" reflectance="0.1"/>
     <material name="arm_mat" rgba="0.18 0.20 0.24 1" specular="0.3" shininess="0.4"/>
     <material name="servo_mat" rgba="0.92 0.45 0.10 1" specular="0.2" shininess="0.3"/>
-    <material name="cup_mat" rgba="0.94 0.95 0.97 0.88" specular="0.15" shininess="0.2"/>
+    <material name="cup_mat" rgba="0.94 0.95 0.97 0.72" specular="0.15" shininess="0.2"/>
     <material name="ball_mat" rgba="1.00 0.24 0.04 1" specular="0.2" shininess="0.3"/>
   </asset>
 
@@ -27,8 +27,8 @@
       <geom material="arm_mat" contype="2" conaffinity="0"/>
     </default>
     <default class="cup_wall">
-      <geom type="box" size="0.002 0.0095 0.0385" material="cup_mat" mass="0.0015"
-            contype="1" conaffinity="1" friction="0.45 0.005 0.0001" solref="0.018 0.8"/>
+      <geom type="box" size="0.004 0.0102 0.0385" material="cup_mat" mass="0.0018"
+            contype="1" conaffinity="1" friction="0.50 0.005 0.0001" solref="0.008 0.95"/>
     </default>
   </default>
 
@@ -78,27 +78,27 @@
                 <site name="cup_rim_center" pos="0 0 0.038" size="0.004" rgba="0 0.6 1 0.5"/>
                 <site name="string_anchor_cup" pos="0 0 -0.043" size="0.003" rgba="1 1 0 1"/>
 
-                <geom name="cup_bottom" type="cylinder" pos="0 0 -0.038" size="0.036 0.003"
+                <geom name="cup_bottom" type="cylinder" pos="0 0 -0.039" size="0.039 0.004"
                       material="cup_mat" mass="0.008" contype="1" conaffinity="1"
-                      friction="0.5 0.005 0.0001" solref="0.018 0.85"/>
+                      friction="0.55 0.005 0.0001" solref="0.008 0.95"/>
 
-                <!-- 16 outward-flared wall segments forming a watertight hollow cup -->
-                <geom name="cup_w00" class="cup_wall" pos=" 0.04100  0.00000 0" quat=" 0.99786  0.00000  0.06535 0.00000"/>
-                <geom name="cup_w01" class="cup_wall" pos=" 0.03788  0.01569 0" quat=" 0.97869 -0.01275  0.06410 0.19467"/>
-                <geom name="cup_w02" class="cup_wall" pos=" 0.02899  0.02899 0" quat=" 0.92190 -0.02501  0.06038 0.38187"/>
-                <geom name="cup_w03" class="cup_wall" pos=" 0.01569  0.03788 0" quat=" 0.82969 -0.03631  0.05434 0.55438"/>
-                <geom name="cup_w04" class="cup_wall" pos=" 0.00000  0.04100 0" quat=" 0.70560 -0.04621  0.04621 0.70560"/>
-                <geom name="cup_w05" class="cup_wall" pos="-0.01569  0.03788 0" quat=" 0.55438 -0.05434  0.03631 0.82969"/>
-                <geom name="cup_w06" class="cup_wall" pos="-0.02899  0.02899 0" quat=" 0.38187 -0.06038  0.02501 0.92190"/>
-                <geom name="cup_w07" class="cup_wall" pos="-0.03788  0.01569 0" quat=" 0.19467 -0.06410  0.01275 0.97869"/>
-                <geom name="cup_w08" class="cup_wall" pos="-0.04100  0.00000 0" quat=" 0.00000 -0.06535  0.00000 0.99786"/>
-                <geom name="cup_w09" class="cup_wall" pos="-0.03788 -0.01569 0" quat="-0.19467 -0.06410 -0.01275 0.97869"/>
-                <geom name="cup_w10" class="cup_wall" pos="-0.02899 -0.02899 0" quat="-0.38187 -0.06038 -0.02501 0.92190"/>
-                <geom name="cup_w11" class="cup_wall" pos="-0.01569 -0.03788 0" quat="-0.55438 -0.05434 -0.03631 0.82969"/>
-                <geom name="cup_w12" class="cup_wall" pos=" 0.00000 -0.04100 0" quat="-0.70560 -0.04621 -0.04621 0.70560"/>
-                <geom name="cup_w13" class="cup_wall" pos=" 0.01569 -0.03788 0" quat="-0.82969 -0.03631 -0.05434 0.55438"/>
-                <geom name="cup_w14" class="cup_wall" pos=" 0.02899 -0.02899 0" quat="-0.92190 -0.02501 -0.06038 0.38187"/>
-                <geom name="cup_w15" class="cup_wall" pos=" 0.03788 -0.01569 0" quat="-0.97869 -0.01275 -0.06410 0.19467"/>
+                <!-- 16 outward-flared wall segments (8 mm thick) forming a watertight hollow cup -->
+                <geom name="cup_w00" class="cup_wall" pos=" 0.04300  0.00000 0" quat=" 0.99786  0.00000  0.06535 0.00000"/>
+                <geom name="cup_w01" class="cup_wall" pos=" 0.03973  0.01646 0" quat=" 0.97869 -0.01275  0.06410 0.19467"/>
+                <geom name="cup_w02" class="cup_wall" pos=" 0.03041  0.03041 0" quat=" 0.92190 -0.02501  0.06038 0.38187"/>
+                <geom name="cup_w03" class="cup_wall" pos=" 0.01646  0.03973 0" quat=" 0.82969 -0.03631  0.05434 0.55438"/>
+                <geom name="cup_w04" class="cup_wall" pos=" 0.00000  0.04300 0" quat=" 0.70560 -0.04621  0.04621 0.70560"/>
+                <geom name="cup_w05" class="cup_wall" pos="-0.01646  0.03973 0" quat=" 0.55438 -0.05434  0.03631 0.82969"/>
+                <geom name="cup_w06" class="cup_wall" pos="-0.03041  0.03041 0" quat=" 0.38187 -0.06038  0.02501 0.92190"/>
+                <geom name="cup_w07" class="cup_wall" pos="-0.03973  0.01646 0" quat=" 0.19467 -0.06410  0.01275 0.97869"/>
+                <geom name="cup_w08" class="cup_wall" pos="-0.04300  0.00000 0" quat=" 0.00000 -0.06535  0.00000 0.99786"/>
+                <geom name="cup_w09" class="cup_wall" pos="-0.03973 -0.01646 0" quat="-0.19467 -0.06410 -0.01275 0.97869"/>
+                <geom name="cup_w10" class="cup_wall" pos="-0.03041 -0.03041 0" quat="-0.38187 -0.06038 -0.02501 0.92190"/>
+                <geom name="cup_w11" class="cup_wall" pos="-0.01646 -0.03973 0" quat="-0.55438 -0.05434 -0.03631 0.82969"/>
+                <geom name="cup_w12" class="cup_wall" pos=" 0.00000 -0.04300 0" quat="-0.70560 -0.04621 -0.04621 0.70560"/>
+                <geom name="cup_w13" class="cup_wall" pos=" 0.01646 -0.03973 0" quat="-0.82969 -0.03631 -0.05434 0.55438"/>
+                <geom name="cup_w14" class="cup_wall" pos=" 0.03041 -0.03041 0" quat="-0.92190 -0.02501 -0.06038 0.38187"/>
+                <geom name="cup_w15" class="cup_wall" pos=" 0.03973 -0.01646 0" quat="-0.97869 -0.01275 -0.06410 0.19467"/>
               </body>
             </body>
           </body>
@@ -110,7 +110,7 @@
     <body name="ball" pos="0.318 0.0 0.336">
       <freejoint name="ball_freejoint"/>
       <geom name="ball_geom" type="sphere" size="0.014" mass="0.025" material="ball_mat"
-            contype="1" conaffinity="1" friction="0.45 0.005 0.0001" solref="0.018 0.8"/>
+            contype="1" conaffinity="1" friction="0.50 0.005 0.0001" solref="0.008 0.95"/>
       <site name="string_anchor_ball" pos="0 0 0" size="0.002" rgba="1 1 0 1"/>
     </body>
   </worldbody>

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
+import os
 import sys
 import time
 from collections import deque
@@ -61,6 +63,40 @@ def resolve_device(device_arg: str, use_gpu: bool) -> str:
     return device
 
 
+def init_wandb_run(args: argparse.Namespace, run_name: str, save_dir: Path, device: str) -> Any:
+    """Initialize a Weights & Biases run when --wandb is passed."""
+    if not args.wandb:
+        return None
+    try:
+        import wandb
+    except ImportError as exc:
+        raise ImportError(
+            "--wandb was enabled, but `wandb` is not installed in this environment. "
+            "Install it manually (e.g. `pip install wandb`) and re-run."
+        ) from exc
+
+    config = {
+        k: (str(v) if isinstance(v, Path) else v)
+        for k, v in vars(args).items()
+    }
+    config["resolved_device"] = device
+    config["run_name"] = run_name
+    config["save_dir"] = str(save_dir)
+
+    run = wandb.init(
+        project=args.wandb_project,
+        entity=args.wandb_entity,
+        group=args.wandb_group,
+        tags=args.wandb_tags,
+        name=run_name,
+        dir=str(save_dir),
+        config=config,
+        sync_tensorboard=bool(importlib.util.find_spec("tensorboard")),
+    )
+    print(f"[WandB] Logging to project='{args.wandb_project}' run='{run_name}'")
+    return run
+
+
 def make_env(
     rank: int,
     seed: int,
@@ -74,6 +110,12 @@ def make_env(
     safety_margin_deg: float,
 ) -> Callable[[], SO101KendamaEnv]:
     def _init() -> SO101KendamaEnv:
+        # Prevent OpenMP / BLAS thread oversubscription across parallel MuJoCo workers
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
         env = SO101KendamaEnv(
             xml_path=xml_path,
             control_hz=50,
@@ -93,18 +135,20 @@ def make_env(
 
 
 class KendamaMetricsCallback(BaseCallback):
-    """Logs SPS, ETA, rolling catch rate, max ball height, and syncs VecNormalize stats."""
+    """Logs SPS, ETA, rolling catch rate, max ball height, WandB metrics, and VecNormalize stats."""
 
     def __init__(
         self,
         save_dir: Path,
         total_timesteps: int,
+        wandb_run: Any = None,
         window: int = 100,
         verbose: int = 1,
     ) -> None:
         super().__init__(verbose=verbose)
         self.save_dir = save_dir
         self.total_timesteps = total_timesteps
+        self.wandb_run = wandb_run
         self._catches: deque[float] = deque(maxlen=window)
         self._max_heights: deque[float] = deque(maxlen=window)
         self._start_time = 0.0
@@ -154,9 +198,25 @@ class KendamaMetricsCallback(BaseCallback):
         self.logger.record("time/avg_sps", avg_sps)
         self.logger.record("time/eta_seconds", eta_s)
 
+        catch_rate = float(np.mean(self._catches)) if self._catches else None
+        mean_max_z = float(np.mean(self._max_heights)) if self._max_heights else None
+
+        if self.wandb_run is not None:
+            wb_metrics: dict[str, Any] = {
+                "train/inst_sps": inst_sps,
+                "train/avg_sps": avg_sps,
+                "train/eta_seconds": eta_s,
+                "train/progress_pct": pct,
+            }
+            if catch_rate is not None:
+                wb_metrics["train/catch_rate"] = catch_rate
+            if mean_max_z is not None:
+                wb_metrics["train/mean_max_rel_rim_z_m"] = mean_max_z
+            self.wandb_run.log(wb_metrics, step=self.num_timesteps)
+
         if self.verbose >= 1:
-            catch_str = f"{100.0 * np.mean(self._catches):5.1f}%" if self._catches else "  n/a"
-            rim_str = f"{100.0 * np.mean(self._max_heights):+5.1f} cm" if self._max_heights else "    n/a"
+            catch_str = f"{100.0 * catch_rate:5.1f}%" if catch_rate is not None else "  n/a"
+            rim_str = f"{100.0 * mean_max_z:+5.1f} cm" if mean_max_z is not None else "    n/a"
             print(
                 f"[Train] {self.num_timesteps:>9,}/{self._target_timesteps:,} ({pct:5.1f}%) | "
                 f"SPS: {inst_sps:6.0f} (avg {avg_sps:6.0f}) | ETA: {format_duration(eta_s)} | "
@@ -173,12 +233,13 @@ class KendamaMetricsCallback(BaseCallback):
 
 
 class SyncEvalCallback(EvalCallback):
-    """EvalCallback that syncs VecNormalize stats and optionally records an eval MP4 video."""
+    """EvalCallback that syncs VecNormalize stats, logs eval metrics/videos to WandB, and saves MP4s."""
 
     def __init__(
         self,
         *args,
         save_dir: Path,
+        wandb_run: Any = None,
         record_video: bool = True,
         video_every_n_evals: int = 1,
         video_camera: str = "side_cam",
@@ -187,18 +248,19 @@ class SyncEvalCallback(EvalCallback):
     ) -> None:
         super().__init__(*args, **kwargs)
         self.save_dir = save_dir
+        self.wandb_run = wandb_run
         self.record_video = record_video
         self.video_every_n_evals = max(1, video_every_n_evals)
         self.video_camera = video_camera
         self.video_env_kwargs = dict(video_env_kwargs or {})
         self._eval_count = 0
 
-    def _record_eval_video(self) -> None:
+    def _record_eval_video(self) -> Path | None:
         try:
             import cv2
         except ImportError:
             print("[Eval Video] Skipping video recording because opencv-python (cv2) is not installed.")
-            return
+            return None
 
         video_dir = self.save_dir / "videos"
         video_dir.mkdir(parents=True, exist_ok=True)
@@ -252,8 +314,10 @@ class SyncEvalCallback(EvalCallback):
                 f"(outcome={outcome}, max_rim_z={max_rim_cm:+.1f} cm, frames={frames_written})",
                 flush=True,
             )
+            return out_path if frames_written > 0 else None
         except Exception as exc:
             print(f"[Eval Video] Warning: failed to render video ({exc})", flush=True)
+            return None
         finally:
             if writer is not None:
                 writer.release()
@@ -273,12 +337,30 @@ class SyncEvalCallback(EvalCallback):
             self._eval_count += 1
             if self.best_mean_reward > prev_best and isinstance(self.training_env, VecNormalize):
                 self.training_env.save(str(self.save_dir / "best_vec_normalize.pkl"))
+
+            video_path: Path | None = None
             if self.record_video and (self._eval_count % self.video_every_n_evals == 0):
-                self._record_eval_video()
+                video_path = self._record_eval_video()
+
+            if self.wandb_run is not None:
+                import wandb
+
+                wb_eval: dict[str, Any] = {
+                    "eval/mean_reward": float(self.last_mean_reward),
+                }
+                if len(self.evaluations_successes) > 0:
+                    wb_eval["eval/catch_rate"] = float(np.mean(self.evaluations_successes[-1]))
+                if len(self.evaluations_length) > 0:
+                    wb_eval["eval/mean_ep_length"] = float(np.mean(self.evaluations_length[-1]))
+                if video_path is not None and video_path.exists():
+                    wb_eval["eval/video"] = wandb.Video(str(video_path), fps=50, format="mp4")
+                self.wandb_run.log(wb_eval, step=self.num_timesteps)
+
         return res
 
 
 def parse_args() -> argparse.Namespace:
+    default_n_envs = min(16, max(4, (os.cpu_count() or 8) // 2))
     parser = argparse.ArgumentParser(description="Train PPO on SO-101 Kendama MuJoCo env")
     parser.add_argument("--xml", type=Path, default=DEFAULT_XML_PATH)
     parser.add_argument("--id", dest="robot_id", type=str, default=DEFAULT_ROBOT_ID, help="LeRobot calibration ID")
@@ -286,36 +368,58 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-pose", type=Path, default=None, help="Optional JSON with kendama starting pose")
     parser.add_argument("--base-pose-key", type=str, default=None, help="Key inside multi-pose JSON")
     parser.add_argument("--safety-margin-deg", type=float, default=8.0, help="Inward buffer from calibrated limits")
+
     parser.add_argument("--total-timesteps", type=int, default=2_000_000)
-    parser.add_argument("--n-envs", type=int, default=8, help="Parallel vectorized envs")
+    parser.add_argument("--n-envs", type=int, default=default_n_envs, help="Parallel vectorized envs (try 16-32 on 32-core CPU)")
     parser.add_argument("--episode-seconds", type=float, default=5.0)
     parser.add_argument("--no-domain-rand", action="store_true", help="Disable domain randomization")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--n-steps", type=int, default=1024, help="Rollout steps per env")
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--n-steps", type=int, default=512, help="Rollout steps per env")
+    parser.add_argument("--batch-size", type=int, default=1024, help="PPO minibatch size (1024-4096 for GPU)")
     parser.add_argument("--n-epochs", type=int, default=10)
     parser.add_argument("--device", type=str, default="auto", help="cpu, cuda, cuda:0, or auto")
     parser.add_argument("--gpu", action="store_true", help="Require CUDA GPU (shorthand for --device cuda)")
+
     parser.add_argument("--eval-freq", type=int, default=50_000, help="Total env timesteps between evaluations")
     parser.add_argument("--eval-episodes", type=int, default=20, help="Number of episodes per eval")
     parser.add_argument("--no-eval-video", action="store_true", help="Disable MP4 video rendering during eval")
     parser.add_argument("--video-every-n-evals", type=int, default=1, help="Record an eval video every N evals")
     parser.add_argument("--video-camera", choices=["side_cam", "front_cam"], default="side_cam")
-    parser.add_argument("--save-dir", type=Path, default=Path("runs/ppo_kendama"))
+
+    parser.add_argument("--runs-root", type=Path, default=Path("runs"), help="Parent directory for timestamped runs")
+    parser.add_argument("--run-name", type=str, default=None, help="Run name (default: ppo_kendama_<unix_time>)")
+    parser.add_argument("--save-dir", type=Path, default=None, help="Explicit output dir (overrides --runs-root/--run-name)")
     parser.add_argument("--resume", type=Path, default=None, help="Path to existing .zip checkpoint")
+
+    parser.add_argument("--wandb", action="store_true", help="Enable Weights & Biases logging")
+    parser.add_argument("--wandb-project", type=str, default="so101-kendama-rl")
+    parser.add_argument("--wandb-entity", type=str, default=None)
+    parser.add_argument("--wandb-group", type=str, default=None)
+    parser.add_argument("--wandb-tags", type=str, nargs="*", default=None)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    args.save_dir.mkdir(parents=True, exist_ok=True)
+    run_unix = int(time.time())
+    run_name = args.run_name or f"ppo_kendama_{run_unix}"
+    save_dir = args.save_dir if args.save_dir is not None else (args.runs_root / run_name)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Run] Output directory: {save_dir.resolve()}")
+
     domain_rand = not args.no_domain_rand
     device = resolve_device(args.device, args.gpu)
+    wandb_run = init_wandb_run(args, run_name=run_name, save_dir=save_dir, device=device)
 
-    tb_log = str(args.save_dir / "tb") if importlib.util.find_spec("tensorboard") else None
+    tb_log = str(save_dir / "tb") if importlib.util.find_spec("tensorboard") else None
     if tb_log is None:
         print("[Logger] tensorboard not installed; skipping TensorBoard log files (stdout SPS/ETA active).")
+
+    # Save run configuration metadata for reproducibility
+    run_meta = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
+    run_meta.update({"run_name": run_name, "run_unix": run_unix, "resolved_device": device})
+    (save_dir / "run_config.json").write_text(json.dumps(run_meta, indent=2) + "\n", encoding="utf-8")
 
     env_fns = [
         make_env(
@@ -335,9 +439,22 @@ def main() -> None:
     base_vec = SubprocVecEnv(env_fns) if args.n_envs > 1 else DummyVecEnv(env_fns)
     base_vec = VecMonitor(base_vec)
 
-    vecnorm_path = args.save_dir / "vec_normalize.pkl"
-    if args.resume is not None and vecnorm_path.exists():
-        train_env = VecNormalize.load(str(vecnorm_path), base_vec)
+    # Locate VecNormalize stats next to --resume checkpoint if resuming
+    resume_vecnorm = None
+    if args.resume is not None:
+        for cand in (
+            args.resume.parent / "vec_normalize.pkl",
+            args.resume.parent.parent / "best_vec_normalize.pkl",
+            args.resume.parent.parent / "vec_normalize.pkl",
+            save_dir / "vec_normalize.pkl",
+        ):
+            if cand.is_file():
+                resume_vecnorm = cand
+                break
+
+    if resume_vecnorm is not None:
+        print(f"[Resume] Loading VecNormalize stats from {resume_vecnorm}")
+        train_env = VecNormalize.load(str(resume_vecnorm), base_vec)
         train_env.training = True
         train_env.norm_reward = True
     else:
@@ -368,7 +485,7 @@ def main() -> None:
     )
 
     if args.resume is not None:
-        print(f"Resuming PPO from {args.resume} ...")
+        print(f"[Resume] Loading PPO model from {args.resume} ...")
         model = PPO.load(str(args.resume), env=train_env, device=device)
     else:
         model = PPO(
@@ -406,24 +523,26 @@ def main() -> None:
     callbacks = CallbackList(
         [
             KendamaMetricsCallback(
-                save_dir=args.save_dir,
+                save_dir=save_dir,
                 total_timesteps=args.total_timesteps,
+                wandb_run=wandb_run,
                 window=100,
             ),
             CheckpointCallback(
                 save_freq=max(1, 100_000 // args.n_envs),
-                save_path=str(args.save_dir / "checkpoints"),
+                save_path=str(save_dir / "checkpoints"),
                 name_prefix="ppo_kendama",
             ),
             SyncEvalCallback(
                 eval_env,
-                save_dir=args.save_dir,
+                save_dir=save_dir,
+                wandb_run=wandb_run,
                 record_video=not args.no_eval_video,
                 video_every_n_evals=args.video_every_n_evals,
                 video_camera=args.video_camera,
                 video_env_kwargs=video_env_kwargs,
-                best_model_save_path=str(args.save_dir / "best"),
-                log_path=str(args.save_dir / "eval_logs"),
+                best_model_save_path=str(save_dir / "best"),
+                log_path=str(save_dir / "eval_logs"),
                 eval_freq=max(1, args.eval_freq // args.n_envs),
                 n_eval_episodes=args.eval_episodes,
                 deterministic=True,
@@ -440,11 +559,13 @@ def main() -> None:
             progress_bar=False,
         )
     finally:
-        model.save(str(args.save_dir / "final_model"))
-        train_env.save(str(args.save_dir / "vec_normalize.pkl"))
+        model.save(str(save_dir / "final_model"))
+        train_env.save(str(save_dir / "vec_normalize.pkl"))
         train_env.close()
         eval_env.close()
-        print(f"Saved final model and VecNormalize stats to {args.save_dir.resolve()}")
+        if wandb_run is not None:
+            wandb_run.finish()
+        print(f"Saved final model and VecNormalize stats to {save_dir.resolve()}")
 
 
 if __name__ == "__main__":

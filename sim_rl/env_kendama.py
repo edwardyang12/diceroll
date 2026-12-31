@@ -182,11 +182,11 @@ class SO101KendamaEnv(gym.Env):
             self._ball_qvel_adr : self._ball_qvel_adr + 6
         ].copy()
 
-        # Catch detection parameters (> 0.5 s inside cup cylinder)
+        # Catch detection parameters (> 0.5 s settled inside cup local cylinder)
         self._catch_hold_steps = int(round(0.5 * control_hz))
-        self._cup_inner_radius = 0.035
-        self._cup_z_min = -0.036
-        self._cup_z_max = 0.032
+        self._cup_inner_radius = 0.037
+        self._cup_z_min = -0.034
+        self._cup_z_max = 0.030
 
         # Episode state
         self.steps = 0
@@ -298,10 +298,13 @@ class SO101KendamaEnv(gym.Env):
 
     def _is_ball_in_cup(
         self, cup_center: np.ndarray, ball_pos: np.ndarray, ball_vel: np.ndarray
-    ) -> tuple[bool, float, float]:
-        rel = ball_pos - cup_center
-        horiz_dist = float(math.hypot(rel[0], rel[1]))
-        rel_z = float(rel[2])
+    ) -> tuple[bool, float, float, float]:
+        # Evaluate containment in the cup's own local frame (handles slight tilt cleanly)
+        cup_rot = self.data.site_xmat[self._cup_center_site_id].reshape(3, 3)
+        rel_local = cup_rot.T @ (ball_pos - cup_center)
+        horiz_dist = float(math.hypot(rel_local[0], rel_local[1]))
+        rel_z = float(rel_local[2])
+
         # Exact world-frame linear velocity of cup_center site
         site_vel_6d = np.zeros(6, dtype=np.float64)
         mujoco.mj_objectVelocity(
@@ -317,16 +320,19 @@ class SO101KendamaEnv(gym.Env):
         in_cup = (
             horiz_dist < self._cup_inner_radius
             and self._cup_z_min <= rel_z <= self._cup_z_max
-            and rel_speed < 0.75
+            and rel_speed < 1.0
         )
-        return in_cup, horiz_dist, rel_z
+        return in_cup, horiz_dist, rel_z, rel_speed
 
     def _compute_reward(self, action: np.ndarray) -> tuple[float, bool, dict[str, Any]]:
         cup_center, cup_rim, ball_pos, ball_vel = self._get_true_kinematics()
-        in_cup, horiz_dist, rel_center_z = self._is_ball_in_cup(cup_center, ball_pos, ball_vel)
+        in_cup, horiz_dist, rel_center_z, rel_speed = self._is_ball_in_cup(
+            cup_center, ball_pos, ball_vel
+        )
 
         rel_rim_z = float(ball_pos[2] - cup_rim[2])
         string_len = float(self.model.tendon_range[self._tendon_id, 1])
+        ball_speed = float(np.linalg.norm(ball_vel))
 
         # Track diagnostics for evaluation failure-mode breakdown
         if rel_rim_z > self._max_ball_rel_rim_z:
@@ -336,48 +342,57 @@ class SO101KendamaEnv(gym.Env):
         if horiz_dist < 0.055 and abs(rel_center_z) < 0.055:
             self._touched_cup = True
 
-        # 1. Swing-up height & energy shaping (capped slightly above rim)
-        #    Maps hanging rest (~ -string_len - 0.08) -> 0.0, rim height (0.0) -> 1.0
-        norm_height = float(np.clip((rel_rim_z + string_len + 0.08) / (string_len + 0.10), 0.0, 1.15))
-        height_reward = 0.25 * (norm_height**2)
-        height_progress = 0.8 * max(0.0, norm_height - self._prev_height_potential)
+        # 1. One-time swing-up progress shaping (capped just above rim so spinning
+        #    the ball overhead continuously cannot farm per-step reward).
+        norm_height = float(
+            np.clip((rel_rim_z + string_len + 0.08) / (string_len + 0.14), 0.0, 1.0)
+        )
+        height_progress = 2.5 * max(0.0, norm_height - self._prev_height_potential)
         self._prev_height_potential = max(self._prev_height_potential, norm_height)
 
-        # 2. Apex proximity reward when ball rises near/above rim and arcs over
+        # 2. Descending apex-intercept shaping (only active near/just above rim while descending)
         apex_reward = 0.0
-        if rel_rim_z > -0.05 and ball_vel[2] < 0.5:
+        if not in_cup and -0.03 <= rel_rim_z <= 0.12 and ball_vel[2] < 0.25:
             horiz_align = math.exp(-(horiz_dist**2) / (2.0 * (0.055**2)))
-            vert_align = math.exp(-((rel_rim_z - 0.03) ** 2) / (2.0 * (0.07**2)))
-            apex_reward = 1.6 * horiz_align * (0.4 + 0.6 * vert_align)
+            vert_align = math.exp(-((rel_rim_z - 0.02) ** 2) / (2.0 * (0.055**2)))
+            apex_reward = 0.35 * horiz_align * (0.4 + 0.6 * vert_align)
 
-        # 3. In-cup stabilization & sparse catch completion (> 0.5 s inside cup)
+        # 3. In-cup stabilization & dominant terminal catch bonus (> 0.5 s settled in cup).
+        #    Max per-step in-cup reward (0.6) has infinite-horizon discounted sum 60.0 << 200.0,
+        #    making stalling/jiggling strictly worse than settling cleanly to trigger catch.
         catch_hold_reward = 0.0
         caught = False
         if in_cup:
             self._catch_steps += 1
-            ball_speed = float(np.linalg.norm(ball_vel))
-            catch_hold_reward = 2.5 + 1.0 * math.exp(-2.0 * ball_speed)
+            catch_hold_reward = 0.20 + 0.40 * math.exp(-3.0 * rel_speed)
             if self._catch_steps >= self._catch_hold_steps:
                 caught = True
-                catch_hold_reward += 100.0
+                catch_hold_reward += 200.0
         else:
             self._catch_steps = 0
 
-        # 4. Smoothness & servo-friendly regularization
+        # 4. Discourage overhead helicoptering / excessive whipping speed
+        whip_penalty = 0.0
+        if rel_rim_z > 0.13:
+            whip_penalty -= 0.15 * (rel_rim_z - 0.13) * 10.0
+        if ball_speed > 2.2:
+            whip_penalty -= 0.06 * (ball_speed - 2.2) ** 2
+
+        # 5. Smoothness & servo-friendly regularization
         action_delta = action - self._prev_action
         smooth_penalty = -0.015 * float(np.dot(action_delta, action_delta))
-        action_mag_penalty = -0.004 * float(np.dot(action, action))
+        action_mag_penalty = -0.005 * float(np.dot(action, action))
 
-        # Penalize keeping the ball far from workspace center / hitting joint limits
+        # Penalize hugging joint limits
         qpos = self.data.qpos[self._qpos_idx]
         limit_margin = np.minimum(qpos - self.joint_low, self.joint_high - qpos)
         limit_penalty = -0.2 * float(np.sum(np.maximum(0.0, 0.08 - limit_margin)))
 
         reward = (
-            height_reward
-            + height_progress
+            height_progress
             + apex_reward
             + catch_hold_reward
+            + whip_penalty
             + smooth_penalty
             + action_mag_penalty
             + limit_penalty
@@ -514,6 +529,7 @@ class SO101KendamaEnv(gym.Env):
         truncated = self.steps >= self.max_steps
         if terminated or truncated:
             info["outcome"] = self._classify_failure(caught)
+            info["is_success"] = caught
 
         if self.render_mode == "human":
             self.render()
