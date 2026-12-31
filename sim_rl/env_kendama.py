@@ -529,9 +529,9 @@ class SO101KendamaEnv(gym.Env):
 
         if self.render_mode == "human":
             if self._viewer is None:
-                import mujoco.viewer
+                from mujoco import viewer as mj_viewer
 
-                self._viewer = mujoco.viewer.launch_passive(self.model, self.data)
+                self._viewer = mj_viewer.launch_passive(self.model, self.data)
             if self._viewer.is_running():
                 self._viewer.sync()
         return None
