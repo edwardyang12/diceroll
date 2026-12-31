@@ -1,0 +1,139 @@
+<mujoco model="so101_kendama">
+  <compiler angle="radian" coordinate="local" inertiafromgeom="true"/>
+
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" density="1.2" viscosity="0.00002"/>
+
+  <visual>
+    <headlight diffuse="0.7 0.7 0.7" ambient="0.3 0.3 0.3" specular="0.1 0.1 0.1"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global offwidth="1280" offheight="720"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.88 0.92 0.96" rgb2="0.65 0.75 0.85" width="512" height="512"/>
+    <texture name="grid_tex" type="2d" builtin="checker" rgb1="0.86 0.88 0.90" rgb2="0.76 0.79 0.82"
+             width="512" height="512" mark="edge" markrgb="0.5 0.5 0.5"/>
+    <material name="grid_mat" texture="grid_tex" texrepeat="8 8" reflectance="0.1"/>
+    <material name="arm_mat" rgba="0.18 0.20 0.24 1" specular="0.3" shininess="0.4"/>
+    <material name="servo_mat" rgba="0.92 0.45 0.10 1" specular="0.2" shininess="0.3"/>
+    <material name="cup_mat" rgba="0.94 0.95 0.97 0.88" specular="0.15" shininess="0.2"/>
+    <material name="ball_mat" rgba="1.00 0.24 0.04 1" specular="0.2" shininess="0.3"/>
+  </asset>
+
+  <default>
+    <joint damping="0.08" armature="0.004" frictionloss="0.01"/>
+    <geom friction="0.4 0.005 0.0001" solref="0.015 0.75" solimp="0.9 0.95 0.001"/>
+    <default class="arm_link">
+      <geom material="arm_mat" contype="2" conaffinity="0"/>
+    </default>
+    <default class="cup_wall">
+      <geom type="box" size="0.002 0.0095 0.0385" material="cup_mat" mass="0.0015"
+            contype="1" conaffinity="1" friction="0.45 0.005 0.0001" solref="0.018 0.8"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0.6 -0.8 1.6" dir="-0.3 0.4 -1" directional="true" castshadow="true"/>
+    <camera name="side_cam" pos="0.32 -0.85 0.55" xyaxes="1 0 0 0 0.1 1"/>
+    <camera name="front_cam" pos="1.05 0.0 0.60" xyaxes="0 1 0 -0.15 0 1"/>
+
+    <geom name="floor" type="plane" size="2 2 0.05" material="grid_mat" contype="1" conaffinity="1"/>
+
+    <!-- Rigid table pedestal holding the clamped SO-101 base at z = 0.45 m -->
+    <body name="base_link" pos="0 0 0.45">
+      <geom name="table_pedestal" type="cylinder" pos="0 0 -0.225" size="0.085 0.225"
+            rgba="0.30 0.32 0.36 1" contype="2" conaffinity="0"/>
+      <geom name="base_housing" type="cylinder" pos="0 0 0.03" size="0.052 0.03"
+            class="arm_link"/>
+
+      <!-- Joint 1: shoulder_pan (Z-axis yaw, validated 0.90 Hz pumping axis) -->
+      <body name="shoulder_pan_body" pos="0 0 0.06">
+        <joint name="shoulder_pan" type="hinge" axis="0 0 1" range="-1.75 1.75"/>
+        <geom name="pan_servo" type="box" pos="0.015 0 0.028" size="0.032 0.022 0.028"
+              material="servo_mat" mass="0.095" contype="2" conaffinity="0"/>
+
+        <!-- Joint 2: shoulder_lift (Y-axis pitch) -->
+        <body name="upper_arm" pos="0.038 0 0.054">
+          <joint name="shoulder_lift" type="hinge" axis="0 1 0" range="-1.40 1.40"/>
+          <geom name="upper_arm_link" type="capsule" fromto="0 0 0 0.080 0 0.085" size="0.016"
+                class="arm_link" mass="0.115"/>
+
+          <!-- Joint 3: elbow_flex (Y-axis pitch) -->
+          <body name="forearm" pos="0.080 0 0.085">
+            <joint name="elbow_flex" type="hinge" axis="0 1 0" range="-1.40 1.40"/>
+            <geom name="elbow_servo" type="box" pos="0.012 0 0" size="0.022 0.018 0.020"
+                  material="servo_mat" mass="0.075" contype="2" conaffinity="0"/>
+            <geom name="forearm_link" type="capsule" fromto="0 0 0 0.135 0 -0.020" size="0.014"
+                  class="arm_link" mass="0.095"/>
+
+            <!-- Joint 4: wrist_flex (Y-axis pitch, auto-leveled to keep cup upright) -->
+            <body name="wrist_body" pos="0.135 0 -0.020">
+              <joint name="wrist_flex" type="hinge" axis="0 1 0" range="-1.57 1.57"/>
+              <geom name="wrist_mount" type="capsule" fromto="0 0 0 0.042 0 0" size="0.012"
+                    class="arm_link" mass="0.045"/>
+
+              <!-- Hollow flared cup (~8.8 cm rim diameter, ~6.8 cm base, 7.6 cm depth) -->
+              <body name="cup_body" pos="0.065 0 0">
+                <site name="cup_center" pos="0 0 0" size="0.004" rgba="0 0.8 0 0.5"/>
+                <site name="cup_rim_center" pos="0 0 0.038" size="0.004" rgba="0 0.6 1 0.5"/>
+                <site name="string_anchor_cup" pos="0 0 -0.043" size="0.003" rgba="1 1 0 1"/>
+
+                <geom name="cup_bottom" type="cylinder" pos="0 0 -0.038" size="0.036 0.003"
+                      material="cup_mat" mass="0.008" contype="1" conaffinity="1"
+                      friction="0.5 0.005 0.0001" solref="0.018 0.85"/>
+
+                <!-- 16 outward-flared wall segments forming a watertight hollow cup -->
+                <geom name="cup_w00" class="cup_wall" pos=" 0.04100  0.00000 0" quat=" 0.99786  0.00000  0.06535 0.00000"/>
+                <geom name="cup_w01" class="cup_wall" pos=" 0.03788  0.01569 0" quat=" 0.97869 -0.01275  0.06410 0.19467"/>
+                <geom name="cup_w02" class="cup_wall" pos=" 0.02899  0.02899 0" quat=" 0.92190 -0.02501  0.06038 0.38187"/>
+                <geom name="cup_w03" class="cup_wall" pos=" 0.01569  0.03788 0" quat=" 0.82969 -0.03631  0.05434 0.55438"/>
+                <geom name="cup_w04" class="cup_wall" pos=" 0.00000  0.04100 0" quat=" 0.70560 -0.04621  0.04621 0.70560"/>
+                <geom name="cup_w05" class="cup_wall" pos="-0.01569  0.03788 0" quat=" 0.55438 -0.05434  0.03631 0.82969"/>
+                <geom name="cup_w06" class="cup_wall" pos="-0.02899  0.02899 0" quat=" 0.38187 -0.06038  0.02501 0.92190"/>
+                <geom name="cup_w07" class="cup_wall" pos="-0.03788  0.01569 0" quat=" 0.19467 -0.06410  0.01275 0.97869"/>
+                <geom name="cup_w08" class="cup_wall" pos="-0.04100  0.00000 0" quat=" 0.00000 -0.06535  0.00000 0.99786"/>
+                <geom name="cup_w09" class="cup_wall" pos="-0.03788 -0.01569 0" quat="-0.19467 -0.06410 -0.01275 0.97869"/>
+                <geom name="cup_w10" class="cup_wall" pos="-0.02899 -0.02899 0" quat="-0.38187 -0.06038 -0.02501 0.92190"/>
+                <geom name="cup_w11" class="cup_wall" pos="-0.01569 -0.03788 0" quat="-0.55438 -0.05434 -0.03631 0.82969"/>
+                <geom name="cup_w12" class="cup_wall" pos=" 0.00000 -0.04100 0" quat="-0.70560 -0.04621 -0.04621 0.70560"/>
+                <geom name="cup_w13" class="cup_wall" pos=" 0.01569 -0.03788 0" quat="-0.82969 -0.03631 -0.05434 0.55438"/>
+                <geom name="cup_w14" class="cup_wall" pos=" 0.02899 -0.02899 0" quat="-0.92190 -0.02501 -0.06038 0.38187"/>
+                <geom name="cup_w15" class="cup_wall" pos=" 0.03788 -0.01569 0" quat="-0.97869 -0.01275 -0.06410 0.19467"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+
+    <!-- Weighted high-contrast ball (2.8 cm diameter, 25 g) hanging 25 cm below cup anchor -->
+    <body name="ball" pos="0.318 0.0 0.336">
+      <freejoint name="ball_freejoint"/>
+      <geom name="ball_geom" type="sphere" size="0.014" mass="0.025" material="ball_mat"
+            contype="1" conaffinity="1" friction="0.45 0.005 0.0001" solref="0.018 0.8"/>
+      <site name="string_anchor_ball" pos="0 0 0" size="0.002" rgba="1 1 0 1"/>
+    </body>
+  </worldbody>
+
+  <!-- Tension-only, zero-compression 25 cm string (slack when length < 0.25 m) -->
+  <tendon>
+    <spatial name="kendama_string" limited="true" range="0 0.25" width="0.0015"
+             rgba="0.92 0.92 0.92 1" damping="0.0003"
+             solreflimit="0.008 1.0" solimplimit="0.95 0.99 0.001">
+      <site site="string_anchor_cup"/>
+      <site site="string_anchor_ball"/>
+    </spatial>
+  </tendon>
+
+  <!-- Feetech STS3215 position-controlled servo actuators (~2.9 N*m stall torque) -->
+  <actuator>
+    <position name="act_shoulder_pan" joint="shoulder_pan" kp="35" kv="1.8"
+              ctrlrange="-1.75 1.75" forcerange="-2.9 2.9"/>
+    <position name="act_shoulder_lift" joint="shoulder_lift" kp="40" kv="2.0"
+              ctrlrange="-1.40 1.40" forcerange="-2.9 2.9"/>
+    <position name="act_elbow_flex" joint="elbow_flex" kp="35" kv="1.8"
+              ctrlrange="-1.40 1.40" forcerange="-2.9 2.9"/>
+    <position name="act_wrist_flex" joint="wrist_flex" kp="30" kv="1.5"
+              ctrlrange="-1.57 1.57" forcerange="-2.9 2.9"/>
+  </actuator>
+</mujoco>

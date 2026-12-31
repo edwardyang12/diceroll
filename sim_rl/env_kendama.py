@@ -1,0 +1,545 @@
+"""Gymnasium environment for SO-101 Cup-and-Ball (Kendama) Sim-to-Real RL."""
+
+from __future__ import annotations
+
+import math
+import sys
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import gymnasium as gym
+import mujoco
+import numpy as np
+
+from common.robot_interface import (
+    ACTIVE_KENDAMA_JOINTS,
+    DEFAULT_ROBOT_ID,
+    compute_relative_joint_limits_deg,
+    load_calibrated_joint_limits_deg,
+    load_pose_deg,
+)
+
+DEFAULT_XML_PATH = Path(__file__).resolve().parent / "assets" / "kendama.xml"
+
+
+class SO101KendamaEnv(gym.Env):
+    """SO-101 Cup-and-Ball (Kendama) MuJoCo Gymnasium environment.
+
+    - Action space (3D, [-1, 1]): velocity-capped delta joint targets for
+      [shoulder_pan, shoulder_lift, elbow_flex] at 50 Hz. `wrist_flex` is
+      automatically leveled to keep the cup upright.
+    - Observation space (12D):
+      [qpos(3), qvel(3), ball_rel_pos(3), ball_vel(3)]
+      where ball_rel_pos = ball_world_pos - cup_center_world_pos.
+    - Domain randomization: string length, ball mass, air/string damping,
+      servo PD gains, 1-2 step action delay, joint backlash (+/- 0.6-1.3 deg),
+      and sensor observation noise.
+    """
+
+    metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 50}
+
+    def __init__(
+        self,
+        xml_path: str | Path = DEFAULT_XML_PATH,
+        control_hz: int = 50,
+        max_episode_seconds: float = 5.0,
+        domain_rand: bool = True,
+        render_mode: str | None = None,
+        camera_name: str = "side_cam",
+        robot_id: str | None = DEFAULT_ROBOT_ID,
+        calibration_path: str | Path | None = None,
+        base_pose_deg: dict[str, float] | None = None,
+        base_pose_path: str | Path | None = None,
+        base_pose_key: str | None = None,
+        safety_margin_deg: float = 8.0,
+    ) -> None:
+        super().__init__()
+        self.xml_path = str(xml_path)
+        self.model = mujoco.MjModel.from_xml_path(self.xml_path)
+        self.data = mujoco.MjData(self.model)
+
+        self.control_hz = control_hz
+        self.control_dt = 1.0 / control_hz
+        self.n_substeps = max(1, int(round(self.control_dt / self.model.opt.timestep)))
+        self.max_steps = int(round(max_episode_seconds * control_hz))
+        self.domain_rand = domain_rand
+        self.render_mode = render_mode
+        self.camera_name = camera_name
+        self.robot_id = robot_id
+        self.safety_margin_deg = safety_margin_deg
+
+        # Active joints: [shoulder_pan, shoulder_lift, elbow_flex]
+        self.action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(3,), dtype=np.float32)
+        # Obs: [qpos(3), qvel(3), ball_rel_pos(3), ball_vel(3)]
+        self.observation_space = gym.spaces.Box(
+            low=-np.inf, high=np.inf, shape=(12,), dtype=np.float32
+        )
+
+        # STS3215 physical speed envelope (~45 RPM = 270 deg/s)
+        self.max_step_deg = 270.0 * self.control_dt
+        self.max_step_rad = math.radians(self.max_step_deg)
+
+        # Cache MuJoCo IDs
+        self._active_jnt_ids = [
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+            for name in ACTIVE_KENDAMA_JOINTS
+        ]
+        self._wrist_jnt_id = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_JOINT, "wrist_flex"
+        )
+        self._wrist_qpos_adr = int(self.model.jnt_qposadr[self._wrist_jnt_id])
+        self._qpos_idx = np.array([self.model.jnt_qposadr[j] for j in self._active_jnt_ids])
+        self._qvel_idx = np.array([self.model.jnt_dofadr[j] for j in self._active_jnt_ids])
+
+        # Load LeRobot calibration guardrails and intersect with base pose + MuJoCo XML limits
+        if base_pose_deg is None and base_pose_path is not None:
+            base_pose_deg = load_pose_deg(base_pose_path, pose_key=base_pose_key)
+        self.base_pose_deg = dict(base_pose_deg) if base_pose_deg is not None else {}
+
+        self.calibrated_limits_deg, self.calibration_file = load_calibrated_joint_limits_deg(
+            robot_id=robot_id or DEFAULT_ROBOT_ID,
+            margin_deg=safety_margin_deg,
+            calibration_path=calibration_path,
+            strict=False,
+        )
+        rel_limits_deg = compute_relative_joint_limits_deg(
+            self.calibrated_limits_deg,
+            base_pose_deg=self.base_pose_deg,
+        )
+
+        xml_low = np.array([self.model.jnt_range[j, 0] for j in self._active_jnt_ids], dtype=np.float64)
+        xml_high = np.array([self.model.jnt_range[j, 1] for j in self._active_jnt_ids], dtype=np.float64)
+        cal_low = np.deg2rad([rel_limits_deg[j][0] for j in ACTIVE_KENDAMA_JOINTS])
+        cal_high = np.deg2rad([rel_limits_deg[j][1] for j in ACTIVE_KENDAMA_JOINTS])
+
+        self.joint_low = np.maximum(xml_low, cal_low)
+        self.joint_high = np.minimum(xml_high, cal_high)
+        if np.any(self.joint_low > self.joint_high):
+            raise ValueError(
+                f"Calibrated relative joint limits {rel_limits_deg} do not overlap with MuJoCo limits."
+            )
+
+        wrist_xml_lo, wrist_xml_hi = self.model.jnt_range[self._wrist_jnt_id]
+        wrist_cal_lo, wrist_cal_hi = np.deg2rad(rel_limits_deg["wrist_flex"])
+        self.wrist_low = float(max(wrist_xml_lo, wrist_cal_lo))
+        self.wrist_high = float(min(wrist_xml_hi, wrist_cal_hi))
+
+        # Mirror calibrated limits into MuJoCo actuator control ranges as an extra guardrail
+        for i, jid in enumerate(self._active_jnt_ids):
+            self.model.actuator_ctrlrange[i, 0] = max(
+                float(self.model.actuator_ctrlrange[i, 0]), float(self.joint_low[i])
+            )
+            self.model.actuator_ctrlrange[i, 1] = min(
+                float(self.model.actuator_ctrlrange[i, 1]), float(self.joint_high[i])
+            )
+            self.model.jnt_range[jid, 0] = max(float(self.model.jnt_range[jid, 0]), float(self.joint_low[i]))
+            self.model.jnt_range[jid, 1] = min(float(self.model.jnt_range[jid, 1]), float(self.joint_high[i]))
+        self.model.actuator_ctrlrange[3, 0] = max(float(self.model.actuator_ctrlrange[3, 0]), self.wrist_low)
+        self.model.actuator_ctrlrange[3, 1] = min(float(self.model.actuator_ctrlrange[3, 1]), self.wrist_high)
+
+        self.active_limits_deg: dict[str, tuple[float, float]] = {
+            j: (float(np.rad2deg(self.joint_low[i])), float(np.rad2deg(self.joint_high[i])))
+            for i, j in enumerate(ACTIVE_KENDAMA_JOINTS)
+        }
+        self.active_limits_deg["wrist_flex"] = (
+            float(np.rad2deg(self.wrist_low)),
+            float(np.rad2deg(self.wrist_high)),
+        )
+
+        self._ball_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "ball")
+        self._ball_jnt_id = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_JOINT, "ball_freejoint"
+        )
+        self._ball_qpos_adr = int(self.model.jnt_qposadr[self._ball_jnt_id])
+        self._ball_qvel_adr = int(self.model.jnt_dofadr[self._ball_jnt_id])
+
+        self._cup_center_site_id = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_SITE, "cup_center"
+        )
+        self._cup_rim_site_id = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_SITE, "cup_rim_center"
+        )
+        self._anchor_cup_site_id = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_SITE, "string_anchor_cup"
+        )
+        self._tendon_id = mujoco.mj_name2id(
+            self.model, mujoco.mjtObj.mjOBJ_TENDON, "kendama_string"
+        )
+
+        # Store nominal physical parameters for domain randomization
+        self._nom_string_len = float(self.model.tendon_range[self._tendon_id, 1])
+        self._nom_ball_mass = float(self.model.body_mass[self._ball_body_id])
+        self._nom_ball_inertia = self.model.body_inertia[self._ball_body_id].copy()
+        self._nom_tendon_damping = float(self.model.tendon_damping[self._tendon_id])
+        self._nom_gainprm = self.model.actuator_gainprm.copy()
+        self._nom_biasprm = self.model.actuator_biasprm.copy()
+        self._nom_ball_damping = self.model.dof_damping[
+            self._ball_qvel_adr : self._ball_qvel_adr + 6
+        ].copy()
+
+        # Catch detection parameters (> 0.5 s inside cup cylinder)
+        self._catch_hold_steps = int(round(0.5 * control_hz))
+        self._cup_inner_radius = 0.035
+        self._cup_z_min = -0.036
+        self._cup_z_max = 0.032
+
+        # Episode state
+        self.steps = 0
+        self._catch_steps = 0
+        self._cmd_targets = np.zeros(3, dtype=np.float64)
+        self._prev_action = np.zeros(3, dtype=np.float32)
+        self._action_queue: deque[np.ndarray] = deque()
+        self._delay_steps = 0
+        self._backlash_half_rad = np.zeros(3, dtype=np.float64)
+        self._effective_ctrl = np.zeros(3, dtype=np.float64)
+        self._wrist_ctrl = 0.0
+
+        # Episode diagnostics (for failure-mode breakdown)
+        self._max_ball_rel_rim_z = -1.0
+        self._touched_cup = False
+        self._min_apex_horiz_dist = np.inf
+        self._prev_height_potential = 0.0
+
+        # Renderers (lazily initialized)
+        self._viewer = None
+        self._renderer = None
+
+    def _apply_domain_randomization(self) -> None:
+        """Randomize string length, ball mass, damping, servo gains, latency, and backlash."""
+        # Reset nominal model parameters first
+        self.model.tendon_range[self._tendon_id, 1] = self._nom_string_len
+        self.model.body_mass[self._ball_body_id] = self._nom_ball_mass
+        self.model.body_inertia[self._ball_body_id] = self._nom_ball_inertia
+        self.model.tendon_damping[self._tendon_id] = self._nom_tendon_damping
+        self.model.actuator_gainprm[:] = self._nom_gainprm
+        self.model.actuator_biasprm[:] = self._nom_biasprm
+        self.model.dof_damping[
+            self._ball_qvel_adr : self._ball_qvel_adr + 6
+        ] = self._nom_ball_damping
+
+        self._delay_steps = 0
+        self._backlash_half_rad[:] = 0.0
+
+        if not self.domain_rand:
+            return
+
+        rng = self.np_random
+
+        # 1. String length: 25 cm +/- 1.5 cm
+        string_len = float(self._nom_string_len + rng.uniform(-0.015, 0.015))
+        self.model.tendon_range[self._tendon_id, 1] = string_len
+
+        # 2. Ball mass: +/- 20% (scale inertia proportionally for a solid sphere)
+        mass_scale = float(rng.uniform(0.80, 1.25))
+        self.model.body_mass[self._ball_body_id] = self._nom_ball_mass * mass_scale
+        self.model.body_inertia[self._ball_body_id] = self._nom_ball_inertia * mass_scale
+
+        # 3. Air / string damping
+        self.model.tendon_damping[self._tendon_id] = float(rng.uniform(0.0001, 0.0025))
+        air_damp = float(rng.uniform(0.0001, 0.0025))
+        self.model.dof_damping[self._ball_qvel_adr : self._ball_qvel_adr + 3] = air_damp
+
+        # 4. Servo PD stiffness/damping variation (+/- 15%)
+        kp_scale = rng.uniform(0.85, 1.15, size=self.model.nu)
+        kv_scale = rng.uniform(0.85, 1.15, size=self.model.nu)
+        self.model.actuator_gainprm[:, 0] = self._nom_gainprm[:, 0] * kp_scale
+        self.model.actuator_biasprm[:, 1] = self._nom_biasprm[:, 1] * kp_scale
+        self.model.actuator_biasprm[:, 2] = self._nom_biasprm[:, 2] * kv_scale
+
+        # 5. USB serial action latency: 1-2 steps @ 50 Hz (20-40 ms)
+        self._delay_steps = int(rng.integers(1, 3))
+
+        # 6. STS3215 gear backlash: +/- 0.6 to 1.3 deg per joint
+        backlash_deg = rng.uniform(0.6, 1.3, size=3)
+        self._backlash_half_rad = np.deg2rad(backlash_deg)
+
+    def _apply_backlash(self, target_rad: np.ndarray) -> np.ndarray:
+        """Deadzone hysteresis model for gear backlash on each active joint."""
+        if not np.any(self._backlash_half_rad > 0.0):
+            self._effective_ctrl = target_rad.copy()
+            return self._effective_ctrl
+
+        diff = target_rad - self._effective_ctrl
+        over = np.abs(diff) > self._backlash_half_rad
+        self._effective_ctrl = np.where(
+            over,
+            target_rad - np.sign(diff) * self._backlash_half_rad,
+            self._effective_ctrl,
+        )
+        return self._effective_ctrl
+
+    def _get_true_kinematics(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cup_center = self.data.site_xpos[self._cup_center_site_id].copy()
+        cup_rim = self.data.site_xpos[self._cup_rim_site_id].copy()
+        ball_pos = self.data.xpos[self._ball_body_id].copy()
+        ball_vel = self.data.qvel[self._ball_qvel_adr : self._ball_qvel_adr + 3].copy()
+        return cup_center, cup_rim, ball_pos, ball_vel
+
+    def _get_obs(self) -> np.ndarray:
+        qpos = self.data.qpos[self._qpos_idx].copy()
+        qvel = self.data.qvel[self._qvel_idx].copy()
+        cup_center, _, ball_pos, ball_vel = self._get_true_kinematics()
+        ball_rel = ball_pos - cup_center
+
+        if self.domain_rand:
+            rng = self.np_random
+            qpos += rng.normal(0.0, 0.005, size=3)       # ~0.3 deg encoder noise
+            qvel += rng.normal(0.0, 0.03, size=3)
+            ball_rel += rng.normal(0.0, 0.004, size=3)   # ~4 mm OpenCV tracker jitter
+            ball_vel += rng.normal(0.0, 0.06, size=3)
+
+        obs = np.concatenate([qpos, qvel, ball_rel, ball_vel]).astype(np.float32)
+        return obs
+
+    def _is_ball_in_cup(
+        self, cup_center: np.ndarray, ball_pos: np.ndarray, ball_vel: np.ndarray
+    ) -> tuple[bool, float, float]:
+        rel = ball_pos - cup_center
+        horiz_dist = float(math.hypot(rel[0], rel[1]))
+        rel_z = float(rel[2])
+        # Exact world-frame linear velocity of cup_center site
+        site_vel_6d = np.zeros(6, dtype=np.float64)
+        mujoco.mj_objectVelocity(
+            self.model,
+            self.data,
+            mujoco.mjtObj.mjOBJ_SITE,
+            self._cup_center_site_id,
+            site_vel_6d,
+            0,
+        )
+        cup_vel = site_vel_6d[3:6]
+        rel_speed = float(np.linalg.norm(ball_vel - cup_vel))
+        in_cup = (
+            horiz_dist < self._cup_inner_radius
+            and self._cup_z_min <= rel_z <= self._cup_z_max
+            and rel_speed < 0.75
+        )
+        return in_cup, horiz_dist, rel_z
+
+    def _compute_reward(self, action: np.ndarray) -> tuple[float, bool, dict[str, Any]]:
+        cup_center, cup_rim, ball_pos, ball_vel = self._get_true_kinematics()
+        in_cup, horiz_dist, rel_center_z = self._is_ball_in_cup(cup_center, ball_pos, ball_vel)
+
+        rel_rim_z = float(ball_pos[2] - cup_rim[2])
+        string_len = float(self.model.tendon_range[self._tendon_id, 1])
+
+        # Track diagnostics for evaluation failure-mode breakdown
+        if rel_rim_z > self._max_ball_rel_rim_z:
+            self._max_ball_rel_rim_z = rel_rim_z
+        if rel_rim_z > -0.02 and ball_vel[2] < 0.35:
+            self._min_apex_horiz_dist = min(self._min_apex_horiz_dist, horiz_dist)
+        if horiz_dist < 0.055 and abs(rel_center_z) < 0.055:
+            self._touched_cup = True
+
+        # 1. Swing-up height & energy shaping (capped slightly above rim)
+        #    Maps hanging rest (~ -string_len - 0.08) -> 0.0, rim height (0.0) -> 1.0
+        norm_height = float(np.clip((rel_rim_z + string_len + 0.08) / (string_len + 0.10), 0.0, 1.15))
+        height_reward = 0.25 * (norm_height**2)
+        height_progress = 0.8 * max(0.0, norm_height - self._prev_height_potential)
+        self._prev_height_potential = max(self._prev_height_potential, norm_height)
+
+        # 2. Apex proximity reward when ball rises near/above rim and arcs over
+        apex_reward = 0.0
+        if rel_rim_z > -0.05 and ball_vel[2] < 0.5:
+            horiz_align = math.exp(-(horiz_dist**2) / (2.0 * (0.055**2)))
+            vert_align = math.exp(-((rel_rim_z - 0.03) ** 2) / (2.0 * (0.07**2)))
+            apex_reward = 1.6 * horiz_align * (0.4 + 0.6 * vert_align)
+
+        # 3. In-cup stabilization & sparse catch completion (> 0.5 s inside cup)
+        catch_hold_reward = 0.0
+        caught = False
+        if in_cup:
+            self._catch_steps += 1
+            ball_speed = float(np.linalg.norm(ball_vel))
+            catch_hold_reward = 2.5 + 1.0 * math.exp(-2.0 * ball_speed)
+            if self._catch_steps >= self._catch_hold_steps:
+                caught = True
+                catch_hold_reward += 100.0
+        else:
+            self._catch_steps = 0
+
+        # 4. Smoothness & servo-friendly regularization
+        action_delta = action - self._prev_action
+        smooth_penalty = -0.015 * float(np.dot(action_delta, action_delta))
+        action_mag_penalty = -0.004 * float(np.dot(action, action))
+
+        # Penalize keeping the ball far from workspace center / hitting joint limits
+        qpos = self.data.qpos[self._qpos_idx]
+        limit_margin = np.minimum(qpos - self.joint_low, self.joint_high - qpos)
+        limit_penalty = -0.2 * float(np.sum(np.maximum(0.0, 0.08 - limit_margin)))
+
+        reward = (
+            height_reward
+            + height_progress
+            + apex_reward
+            + catch_hold_reward
+            + smooth_penalty
+            + action_mag_penalty
+            + limit_penalty
+        )
+
+        info = {
+            "caught": caught,
+            "in_cup": in_cup,
+            "catch_steps": self._catch_steps,
+            "ball_rel_rim_z": rel_rim_z,
+            "max_ball_rel_rim_z": self._max_ball_rel_rim_z,
+            "horiz_dist": horiz_dist,
+            "min_apex_horiz_dist": self._min_apex_horiz_dist,
+            "touched_cup": self._touched_cup,
+        }
+        return float(reward), caught, info
+
+    def _classify_failure(self, caught: bool) -> str:
+        if caught:
+            return "catch"
+        if self._max_ball_rel_rim_z < -0.01:
+            return "short_of_rim"
+        if self._touched_cup:
+            return "rim_bounce"
+        return "mistimed_intercept"
+
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, Any] | None = None
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        super().reset(seed=seed)
+        mujoco.mj_resetData(self.model, self.data)
+        self._apply_domain_randomization()
+
+        # Optional small initial joint pose jitter (clamped inside calibrated safe bounds)
+        init_q = np.clip(np.zeros(3, dtype=np.float64), self.joint_low, self.joint_high)
+        if self.domain_rand:
+            init_q = np.clip(
+                init_q + self.np_random.uniform(-0.04, 0.04, size=3),
+                self.joint_low,
+                self.joint_high,
+            )
+        init_wrist = float(np.clip(-(init_q[1] + init_q[2]), self.wrist_low, self.wrist_high))
+
+        self.data.qpos[self._qpos_idx] = init_q
+        self.data.qpos[self._wrist_qpos_adr] = init_wrist
+        self.data.ctrl[:3] = init_q
+        self.data.ctrl[3] = init_wrist
+        mujoco.mj_forward(self.model, self.data)
+
+        # Hang ball cleanly below the cup anchor at the randomized string length
+        anchor = self.data.site_xpos[self._anchor_cup_site_id].copy()
+        string_len = float(self.model.tendon_range[self._tendon_id, 1])
+        ball_pos = anchor + np.array([0.0, 0.0, -string_len], dtype=np.float64)
+        if self.domain_rand:
+            ball_pos[0] += float(self.np_random.uniform(-0.012, 0.012))
+            ball_pos[1] += float(self.np_random.uniform(-0.012, 0.012))
+            ball_pos[2] = anchor[2] - math.sqrt(
+                max(1e-4, string_len**2 - (ball_pos[0] - anchor[0]) ** 2 - (ball_pos[1] - anchor[1]) ** 2)
+            )
+
+        self.data.qpos[self._ball_qpos_adr : self._ball_qpos_adr + 3] = ball_pos
+        self.data.qpos[self._ball_qpos_adr + 3 : self._ball_qpos_adr + 7] = [1.0, 0.0, 0.0, 0.0]
+        self.data.qvel[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+
+        self.steps = 0
+        self._catch_steps = 0
+        self._cmd_targets = init_q.copy()
+        self._effective_ctrl = init_q.copy()
+        self._wrist_ctrl = init_wrist
+        self._prev_action = np.zeros(3, dtype=np.float32)
+
+        self._action_queue = deque(maxlen=max(1, self._delay_steps + 1))
+        for _ in range(self._delay_steps):
+            self._action_queue.append(init_q.copy())
+
+        self._max_ball_rel_rim_z = -1.0
+        self._touched_cup = False
+        self._min_apex_horiz_dist = np.inf
+        self._prev_height_potential = 0.0
+
+        return self._get_obs(), {}
+
+    def step(
+        self, action: np.ndarray
+    ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+        self.steps += 1
+        act = np.clip(np.asarray(action, dtype=np.float32), -1.0, 1.0)
+
+        # Map normalized action [-1, 1] -> velocity-capped joint targets inside calibrated limits
+        next_targets = np.clip(
+            self._cmd_targets + act.astype(np.float64) * self.max_step_rad,
+            self.joint_low,
+            self.joint_high,
+        )
+        # Keep coupled auto-leveled wrist_flex within its calibrated headroom
+        pitch_sum = next_targets[1] + next_targets[2]
+        min_pitch_sum = -self.wrist_high
+        max_pitch_sum = -self.wrist_low
+        if pitch_sum < min_pitch_sum or pitch_sum > max_pitch_sum:
+            clamped_sum = float(np.clip(pitch_sum, min_pitch_sum, max_pitch_sum))
+            excess = pitch_sum - clamped_sum
+            next_targets[1] = float(
+                np.clip(next_targets[1] - 0.5 * excess, self.joint_low[1], self.joint_high[1])
+            )
+            next_targets[2] = float(
+                np.clip(clamped_sum - next_targets[1], self.joint_low[2], self.joint_high[2])
+            )
+        self._cmd_targets = next_targets
+
+        # Apply USB serial latency queue
+        self._action_queue.append(self._cmd_targets.copy())
+        delayed_target = self._action_queue.popleft()
+
+        # Apply STS3215 gear backlash + velocity-capped auto-leveling wrist
+        ctrl_3 = self._apply_backlash(delayed_target)
+        desired_wrist = float(np.clip(-(ctrl_3[1] + ctrl_3[2]), self.wrist_low, self.wrist_high))
+        wrist_delta = float(np.clip(desired_wrist - self._wrist_ctrl, -self.max_step_rad, self.max_step_rad))
+        self._wrist_ctrl = float(np.clip(self._wrist_ctrl + wrist_delta, self.wrist_low, self.wrist_high))
+
+        self.data.ctrl[0] = ctrl_3[0]
+        self.data.ctrl[1] = ctrl_3[1]
+        self.data.ctrl[2] = ctrl_3[2]
+        self.data.ctrl[3] = self._wrist_ctrl
+
+        for _ in range(self.n_substeps):
+            mujoco.mj_step(self.model, self.data)
+
+        obs = self._get_obs()
+        reward, caught, info = self._compute_reward(act)
+        self._prev_action = act.copy()
+
+        terminated = caught
+        truncated = self.steps >= self.max_steps
+        if terminated or truncated:
+            info["outcome"] = self._classify_failure(caught)
+
+        if self.render_mode == "human":
+            self.render()
+
+        return obs, reward, terminated, truncated, info
+
+    def render(self) -> np.ndarray | None:
+        if self.render_mode == "rgb_array":
+            if self._renderer is None:
+                self._renderer = mujoco.Renderer(self.model, height=480, width=640)
+            self._renderer.update_scene(self.data, camera=self.camera_name)
+            return self._renderer.render()
+
+        if self.render_mode == "human":
+            if self._viewer is None:
+                import mujoco.viewer
+
+                self._viewer = mujoco.viewer.launch_passive(self.model, self.data)
+            if self._viewer.is_running():
+                self._viewer.sync()
+        return None
+
+    def close(self) -> None:
+        if self._viewer is not None:
+            self._viewer.close()
+            self._viewer = None
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None

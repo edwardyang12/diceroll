@@ -1,0 +1,34 @@
+{
+  "home": {
+    "shoulder_pan.pos": -78.15384615384616,
+    "shoulder_lift.pos": -12.0,
+    "elbow_flex.pos": 36.08791208791209,
+    "wrist_flex.pos": 83.86813186813187,
+    "wrist_roll.pos": -4.43956043956044,
+    "gripper.pos": 5.140507196710075
+  },
+  "windup": {
+    "shoulder_pan.pos": -57.67032967032967,
+    "shoulder_lift.pos": -11.12087912087912,
+    "elbow_flex.pos": 31.252747252747252,
+    "wrist_flex.pos": 83.86813186813187,
+    "wrist_roll.pos": -4.967032967032967,
+    "gripper.pos": 3.221384509938314
+  },
+  "release": {
+    "shoulder_pan.pos": 11.164835164835164,
+    "shoulder_lift.pos": -11.12087912087912,
+    "elbow_flex.pos": 31.252747252747252,
+    "wrist_flex.pos": 83.86813186813187,
+    "wrist_roll.pos": -4.967032967032967,
+    "gripper.pos": 3.221384509938314
+  },
+  "follow_through": {
+    "shoulder_pan.pos": 10.373626373626374,
+    "shoulder_lift.pos": -11.12087912087912,
+    "elbow_flex.pos": 31.252747252747252,
+    "wrist_flex.pos": 83.86813186813187,
+    "wrist_roll.pos": -5.054945054945055,
+    "gripper.pos": 23.71487320082248
+  }
+}
