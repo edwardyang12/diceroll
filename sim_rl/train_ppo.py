@@ -24,7 +24,7 @@ from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize
 
 from common.robot_interface import DEFAULT_ROBOT_ID
-from sim_rl.env_kendama import DEFAULT_XML_PATH, SO101KendamaEnv
+from sim_rl.env_kendama import DEFAULT_XML_PATH, OBS_MODES, SO101KendamaEnv
 
 
 def format_duration(seconds: float) -> str:
@@ -102,6 +102,10 @@ def make_env(
     seed: int,
     xml_path: Path,
     domain_rand: bool,
+    obs_mode: str,
+    history_len: int,
+    max_speed_deg_s: float,
+    pitch_limit_deg: float,
     max_episode_seconds: float,
     robot_id: str,
     calibration_path: Path | None,
@@ -121,6 +125,10 @@ def make_env(
             control_hz=50,
             max_episode_seconds=max_episode_seconds,
             domain_rand=domain_rand,
+            obs_mode=obs_mode,
+            history_len=history_len,
+            max_speed_deg_s=max_speed_deg_s,
+            pitch_limit_deg=pitch_limit_deg,
             robot_id=robot_id,
             calibration_path=calibration_path,
             base_pose_path=base_pose_path,
@@ -368,16 +376,44 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-pose", type=Path, default=None, help="Optional JSON with kendama starting pose")
     parser.add_argument("--base-pose-key", type=str, default=None, help="Key inside multi-pose JSON")
     parser.add_argument("--safety-margin-deg", type=float, default=8.0, help="Inward buffer from calibrated limits")
+    parser.add_argument(
+        "--obs-mode",
+        choices=list(OBS_MODES),
+        default="front_2d",
+        help="Observation projection: front_2d (single front cam), side_2d (single side cam), or full_3d",
+    )
+    parser.add_argument(
+        "--history-len",
+        type=int,
+        default=1,
+        help="1 = single frame w/ velocities (default); >1 (e.g. 4-6) = position+prev_action history stack",
+    )
+    parser.add_argument(
+        "--max-speed-deg-s",
+        type=float,
+        default=180.0,
+        help="Loaded STS3215 servo speed cap in deg/s (default 180 vs 270 no-load)",
+    )
+    parser.add_argument(
+        "--pitch-limit-deg",
+        type=float,
+        default=15.0,
+        help="Relative excursion cap (+/- deg) for shoulder_lift & elbow_flex (15 deg forces shoulder_pan pumping)",
+    )
 
     parser.add_argument("--total-timesteps", type=int, default=2_000_000)
     parser.add_argument("--n-envs", type=int, default=default_n_envs, help="Parallel vectorized envs (try 16-32 on 32-core CPU)")
     parser.add_argument("--episode-seconds", type=float, default=5.0)
     parser.add_argument("--no-domain-rand", action="store_true", help="Disable domain randomization")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=2.5e-4)
+    parser.add_argument("--lr-schedule", choices=["linear", "constant"], default="linear", help="Decay LR down to 0.1*lr")
+    parser.add_argument("--gamma", type=float, default=0.995, help="Discount factor (0.995 supports multi-cycle pumping)")
     parser.add_argument("--n-steps", type=int, default=512, help="Rollout steps per env")
-    parser.add_argument("--batch-size", type=int, default=1024, help="PPO minibatch size (1024-4096 for GPU)")
+    parser.add_argument("--batch-size", type=int, default=1024, help="PPO minibatch size (1024-2048 recommended for 24 envs)")
     parser.add_argument("--n-epochs", type=int, default=10)
+    parser.add_argument("--ent-coef", type=float, default=0.003, help="Entropy bonus coefficient")
+    parser.add_argument("--target-kl", type=float, default=0.02, help="Early-stop PPO epochs if approx_kl exceeds 1.5*target_kl (<=0 disables)")
     parser.add_argument("--device", type=str, default="auto", help="cpu, cuda, cuda:0, or auto")
     parser.add_argument("--gpu", action="store_true", help="Require CUDA GPU (shorthand for --device cuda)")
 
@@ -385,7 +421,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-episodes", type=int, default=20, help="Number of episodes per eval")
     parser.add_argument("--no-eval-video", action="store_true", help="Disable MP4 video rendering during eval")
     parser.add_argument("--video-every-n-evals", type=int, default=1, help="Record an eval video every N evals")
-    parser.add_argument("--video-camera", choices=["side_cam", "front_cam"], default="side_cam")
+    parser.add_argument("--video-camera", choices=["side_cam", "front_cam", "iso_cam"], default="iso_cam")
 
     parser.add_argument("--runs-root", type=Path, default=Path("runs"), help="Parent directory for timestamped runs")
     parser.add_argument("--run-name", type=str, default=None, help="Run name (default: ppo_kendama_<unix_time>)")
@@ -427,6 +463,10 @@ def main() -> None:
             args.seed,
             args.xml,
             domain_rand,
+            args.obs_mode,
+            args.history_len,
+            args.max_speed_deg_s,
+            args.pitch_limit_deg,
             args.episode_seconds,
             args.robot_id,
             args.calibration_path,
@@ -467,6 +507,10 @@ def main() -> None:
                 args.seed,
                 args.xml,
                 domain_rand,
+                args.obs_mode,
+                args.history_len,
+                args.max_speed_deg_s,
+                args.pitch_limit_deg,
                 args.episode_seconds,
                 args.robot_id,
                 args.calibration_path,
@@ -484,6 +528,13 @@ def main() -> None:
         net_arch=dict(pi=[256, 256], vf=[256, 256]),
     )
 
+    lr_fn: float | Callable[[float], float]
+    if args.lr_schedule == "linear":
+        base_lr = float(args.lr)
+        lr_fn = lambda progress_remaining: base_lr * (0.1 + 0.9 * progress_remaining)
+    else:
+        lr_fn = float(args.lr)
+
     if args.resume is not None:
         print(f"[Resume] Loading PPO model from {args.resume} ...")
         model = PPO.load(str(args.resume), env=train_env, device=device)
@@ -491,14 +542,15 @@ def main() -> None:
         model = PPO(
             policy="MlpPolicy",
             env=train_env,
-            learning_rate=args.lr,
+            learning_rate=lr_fn,
             n_steps=args.n_steps,
             batch_size=args.batch_size,
             n_epochs=args.n_epochs,
-            gamma=0.99,
+            gamma=args.gamma,
             gae_lambda=0.95,
             clip_range=0.2,
-            ent_coef=0.005,
+            ent_coef=args.ent_coef,
+            target_kl=(args.target_kl if args.target_kl > 0 else None),
             vf_coef=0.5,
             max_grad_norm=0.5,
             policy_kwargs=policy_kwargs,
@@ -513,6 +565,10 @@ def main() -> None:
         control_hz=50,
         max_episode_seconds=args.episode_seconds,
         domain_rand=domain_rand,
+        obs_mode=args.obs_mode,
+        history_len=args.history_len,
+        max_speed_deg_s=args.max_speed_deg_s,
+        pitch_limit_deg=args.pitch_limit_deg,
         robot_id=args.robot_id,
         calibration_path=args.calibration_path,
         base_pose_path=args.base_pose,

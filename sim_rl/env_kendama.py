@@ -25,6 +25,16 @@ from common.robot_interface import (
 )
 
 DEFAULT_XML_PATH = Path(__file__).resolve().parent / "assets" / "kendama.xml"
+OBS_MODES = ("front_2d", "side_2d", "full_3d")
+ARM_GEOM_NAMES = (
+    "table_pedestal",
+    "base_housing",
+    "pan_servo",
+    "upper_arm_link",
+    "elbow_servo",
+    "forearm_link",
+    "wrist_mount",
+)
 
 
 class SO101KendamaEnv(gym.Env):
@@ -33,9 +43,14 @@ class SO101KendamaEnv(gym.Env):
     - Action space (3D, [-1, 1]): velocity-capped delta joint targets for
       [shoulder_pan, shoulder_lift, elbow_flex] at 50 Hz. `wrist_flex` is
       automatically leveled to keep the cup upright.
-    - Observation space (12D):
-      [qpos(3), qvel(3), ball_rel_pos(3), ball_vel(3)]
-      where ball_rel_pos = ball_world_pos - cup_center_world_pos.
+    - Observation space (controlled by `obs_mode` and `history_len`):
+      * When `history_len == 1` (default): includes explicit velocities:
+        - `front_2d` (10D): [qpos(3), qvel(3), ball_rel_y, ball_rel_z, ball_vy, ball_vz]
+        - `side_2d`  (10D): [qpos(3), qvel(3), ball_rel_x, ball_rel_z, ball_vx, ball_vz]
+        - `full_3d`  (12D): [qpos(3), qvel(3), ball_rel_pos(3), ball_vel(3)]
+      * When `history_len > 1` (e.g. `6`, conventional Sim-to-Real position history):
+        drops noisy finite-difference velocities and stacks the last `history_len`
+        frames [qpos(3), prev_action(3), ball_rel(2 or 3)] -> (8 * K)D or (9 * K)D.
     - Domain randomization: string length, ball mass, air/string damping,
       servo PD gains, 1-2 step action delay, joint backlash (+/- 0.6-1.3 deg),
       and sensor observation noise.
@@ -49,8 +64,12 @@ class SO101KendamaEnv(gym.Env):
         control_hz: int = 50,
         max_episode_seconds: float = 5.0,
         domain_rand: bool = True,
+        obs_mode: str = "front_2d",
+        history_len: int = 1,
+        max_speed_deg_s: float = 180.0,
+        pitch_limit_deg: float = 15.0,
         render_mode: str | None = None,
-        camera_name: str = "side_cam",
+        camera_name: str = "iso_cam",
         robot_id: str | None = DEFAULT_ROBOT_ID,
         calibration_path: str | Path | None = None,
         base_pose_deg: dict[str, float] | None = None,
@@ -59,6 +78,11 @@ class SO101KendamaEnv(gym.Env):
         safety_margin_deg: float = 8.0,
     ) -> None:
         super().__init__()
+        if obs_mode not in OBS_MODES:
+            raise ValueError(f"Unknown obs_mode '{obs_mode}'. Choose from {OBS_MODES}.")
+        if history_len < 1:
+            raise ValueError(f"history_len must be >= 1, got {history_len}.")
+
         self.xml_path = str(xml_path)
         self.model = mujoco.MjModel.from_xml_path(self.xml_path)
         self.data = mujoco.MjData(self.model)
@@ -68,6 +92,10 @@ class SO101KendamaEnv(gym.Env):
         self.n_substeps = max(1, int(round(self.control_dt / self.model.opt.timestep)))
         self.max_steps = int(round(max_episode_seconds * control_hz))
         self.domain_rand = domain_rand
+        self.obs_mode = obs_mode
+        self.history_len = int(history_len)
+        self.max_speed_deg_s = float(max_speed_deg_s)
+        self.pitch_limit_deg = float(pitch_limit_deg)
         self.render_mode = render_mode
         self.camera_name = camera_name
         self.robot_id = robot_id
@@ -75,13 +103,17 @@ class SO101KendamaEnv(gym.Env):
 
         # Active joints: [shoulder_pan, shoulder_lift, elbow_flex]
         self.action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(3,), dtype=np.float32)
-        # Obs: [qpos(3), qvel(3), ball_rel_pos(3), ball_vel(3)]
+        if self.history_len > 1:
+            frame_dim = 9 if obs_mode == "full_3d" else 8
+            obs_dim = frame_dim * self.history_len
+        else:
+            obs_dim = 12 if obs_mode == "full_3d" else 10
         self.observation_space = gym.spaces.Box(
-            low=-np.inf, high=np.inf, shape=(12,), dtype=np.float32
+            low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
         )
 
-        # STS3215 physical speed envelope (~45 RPM = 270 deg/s)
-        self.max_step_deg = 270.0 * self.control_dt
+        # Realistic loaded STS3215 speed cap (default 180 deg/s vs 270 deg/s no-load ceiling)
+        self.max_step_deg = self.max_speed_deg_s * self.control_dt
         self.max_step_rad = math.radians(self.max_step_deg)
 
         # Cache MuJoCo IDs
@@ -107,9 +139,16 @@ class SO101KendamaEnv(gym.Env):
             calibration_path=calibration_path,
             strict=False,
         )
+        task_excursion_deg = {
+            "shoulder_pan": (-75.0, 75.0),
+            "shoulder_lift": (-self.pitch_limit_deg, self.pitch_limit_deg),
+            "elbow_flex": (-self.pitch_limit_deg, self.pitch_limit_deg),
+            "wrist_flex": (-85.0, 85.0),
+        }
         rel_limits_deg = compute_relative_joint_limits_deg(
             self.calibrated_limits_deg,
             base_pose_deg=self.base_pose_deg,
+            task_excursion_deg=task_excursion_deg,
         )
 
         xml_low = np.array([self.model.jnt_range[j, 0] for j in self._active_jnt_ids], dtype=np.float64)
@@ -152,6 +191,12 @@ class SO101KendamaEnv(gym.Env):
         )
 
         self._ball_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "ball")
+        self._ball_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "ball_geom")
+        self._arm_geom_ids = {
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, g)
+            for g in ARM_GEOM_NAMES
+            if mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, g) >= 0
+        }
         self._ball_jnt_id = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_JOINT, "ball_freejoint"
         )
@@ -194,6 +239,9 @@ class SO101KendamaEnv(gym.Env):
         self._cmd_targets = np.zeros(3, dtype=np.float64)
         self._prev_action = np.zeros(3, dtype=np.float32)
         self._action_queue: deque[np.ndarray] = deque()
+        self._obs_history: deque[np.ndarray] = deque(maxlen=self.history_len)
+        self._last_ball_rel_meas = np.zeros(3, dtype=np.float64)
+        self._cam_calib_bias = np.zeros(3, dtype=np.float64)
         self._delay_steps = 0
         self._backlash_half_rad = np.zeros(3, dtype=np.float64)
         self._effective_ctrl = np.zeros(3, dtype=np.float64)
@@ -202,6 +250,7 @@ class SO101KendamaEnv(gym.Env):
         # Episode diagnostics (for failure-mode breakdown)
         self._max_ball_rel_rim_z = -1.0
         self._touched_cup = False
+        self._arm_hits = 0
         self._min_apex_horiz_dist = np.inf
         self._prev_height_potential = 0.0
 
@@ -224,6 +273,7 @@ class SO101KendamaEnv(gym.Env):
 
         self._delay_steps = 0
         self._backlash_half_rad[:] = 0.0
+        self._cam_calib_bias[:] = 0.0
 
         if not self.domain_rand:
             return
@@ -258,6 +308,9 @@ class SO101KendamaEnv(gym.Env):
         backlash_deg = rng.uniform(0.6, 1.3, size=3)
         self._backlash_half_rad = np.deg2rad(backlash_deg)
 
+        # 7. Constant per-episode camera calibration offset (+/- 3 mm)
+        self._cam_calib_bias = rng.uniform(-0.003, 0.003, size=3)
+
     def _apply_backlash(self, target_rad: np.ndarray) -> np.ndarray:
         """Deadzone hysteresis model for gear backlash on each active joint."""
         if not np.any(self._backlash_half_rad > 0.0):
@@ -280,7 +333,43 @@ class SO101KendamaEnv(gym.Env):
         ball_vel = self.data.qvel[self._ball_qvel_adr : self._ball_qvel_adr + 3].copy()
         return cup_center, cup_rim, ball_pos, ball_vel
 
-    def _get_obs(self) -> np.ndarray:
+    def _get_position_frame(self) -> np.ndarray:
+        """Single frame [qpos(3), prev_action(3), ball_rel(2 or 3)] for history stacking."""
+        qpos = self.data.qpos[self._qpos_idx].copy()
+        cup_center, _, ball_pos, _ = self._get_true_kinematics()
+        ball_rel = ball_pos - cup_center
+
+        if self.domain_rand:
+            rng = self.np_random
+            qpos += rng.normal(0.0, 0.003, size=3)       # ~0.17 deg encoder noise
+            # 2% chance of repeating previous ball detection (missed webcam frame)
+            if self.steps > 0 and rng.random() < 0.02:
+                ball_rel = self._last_ball_rel_meas.copy()
+            else:
+                # Realistic ~1.5 mm sub-pixel HSV centroid jitter + per-episode calibration bias
+                ball_rel = ball_rel + self._cam_calib_bias + rng.normal(0.0, 0.0015, size=3)
+
+        self._last_ball_rel_meas = ball_rel.copy()
+        prev_act = self._prev_action.astype(np.float64)
+        if self.obs_mode == "front_2d":
+            frame = np.concatenate([qpos, prev_act, ball_rel[[1, 2]]])
+        elif self.obs_mode == "side_2d":
+            frame = np.concatenate([qpos, prev_act, ball_rel[[0, 2]]])
+        else:
+            frame = np.concatenate([qpos, prev_act, ball_rel])
+        return frame.astype(np.float32)
+
+    def _get_obs(self, reset_history: bool = False) -> np.ndarray:
+        if self.history_len > 1:
+            frame = self._get_position_frame()
+            if reset_history or len(self._obs_history) == 0:
+                self._obs_history.clear()
+                for _ in range(self.history_len):
+                    self._obs_history.append(frame.copy())
+            else:
+                self._obs_history.append(frame)
+            return np.concatenate(list(self._obs_history)).astype(np.float32)
+
         qpos = self.data.qpos[self._qpos_idx].copy()
         qvel = self.data.qvel[self._qvel_idx].copy()
         cup_center, _, ball_pos, ball_vel = self._get_true_kinematics()
@@ -290,11 +379,27 @@ class SO101KendamaEnv(gym.Env):
             rng = self.np_random
             qpos += rng.normal(0.0, 0.005, size=3)       # ~0.3 deg encoder noise
             qvel += rng.normal(0.0, 0.03, size=3)
-            ball_rel += rng.normal(0.0, 0.004, size=3)   # ~4 mm OpenCV tracker jitter
-            ball_vel += rng.normal(0.0, 0.06, size=3)
+            ball_rel += rng.normal(0.0, 0.005, size=3)   # ~5 mm OpenCV tracker jitter
+            ball_vel += rng.normal(0.0, 0.07, size=3)
 
-        obs = np.concatenate([qpos, qvel, ball_rel, ball_vel]).astype(np.float32)
-        return obs
+        if self.obs_mode == "front_2d":
+            # Single front-facing camera: lateral Y + vertical Z
+            obs = np.concatenate([qpos, qvel, ball_rel[[1, 2]], ball_vel[[1, 2]]])
+        elif self.obs_mode == "side_2d":
+            # Single side-facing camera: radial X + vertical Z
+            obs = np.concatenate([qpos, qvel, ball_rel[[0, 2]], ball_vel[[0, 2]]])
+        else:
+            obs = np.concatenate([qpos, qvel, ball_rel, ball_vel])
+        return obs.astype(np.float32)
+
+    def _has_ball_arm_contact(self) -> bool:
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            if (c.geom1 == self._ball_geom_id and c.geom2 in self._arm_geom_ids) or (
+                c.geom2 == self._ball_geom_id and c.geom1 in self._arm_geom_ids
+            ):
+                return True
+        return False
 
     def _is_ball_in_cup(
         self, cup_center: np.ndarray, ball_pos: np.ndarray, ball_vel: np.ndarray
@@ -342,20 +447,22 @@ class SO101KendamaEnv(gym.Env):
         if horiz_dist < 0.055 and abs(rel_center_z) < 0.055:
             self._touched_cup = True
 
-        # 1. One-time swing-up progress shaping (capped just above rim so spinning
-        #    the ball overhead continuously cannot farm per-step reward).
+        # 1. Swing-up shaping: strong one-time peak height progress (+18.0 from rest to rim+6cm)
+        #    plus gentle bounded swing energy strictly below rim (turns off above rim so
+        #    helicoptering overhead cannot farm reward).
         norm_height = float(
             np.clip((rel_rim_z + string_len + 0.08) / (string_len + 0.14), 0.0, 1.0)
         )
-        height_progress = 2.5 * max(0.0, norm_height - self._prev_height_potential)
+        height_progress = 18.0 * max(0.0, norm_height - self._prev_height_potential)
         self._prev_height_potential = max(self._prev_height_potential, norm_height)
+        swing_shaping = 0.08 * (norm_height**2) if (not in_cup and rel_rim_z < 0.02) else 0.0
 
         # 2. Descending apex-intercept shaping (only active near/just above rim while descending)
         apex_reward = 0.0
         if not in_cup and -0.03 <= rel_rim_z <= 0.12 and ball_vel[2] < 0.25:
             horiz_align = math.exp(-(horiz_dist**2) / (2.0 * (0.055**2)))
             vert_align = math.exp(-((rel_rim_z - 0.02) ** 2) / (2.0 * (0.055**2)))
-            apex_reward = 0.35 * horiz_align * (0.4 + 0.6 * vert_align)
+            apex_reward = 0.40 * horiz_align * (0.4 + 0.6 * vert_align)
 
         # 3. In-cup stabilization & dominant terminal catch bonus (> 0.5 s settled in cup).
         #    Max per-step in-cup reward (0.6) has infinite-horizon discounted sum 60.0 << 200.0,
@@ -371,28 +478,46 @@ class SO101KendamaEnv(gym.Env):
         else:
             self._catch_steps = 0
 
-        # 4. Discourage overhead helicoptering / excessive whipping speed
-        whip_penalty = 0.0
-        if rel_rim_z > 0.13:
-            whip_penalty -= 0.15 * (rel_rim_z - 0.13) * 10.0
-        if ball_speed > 2.2:
-            whip_penalty -= 0.06 * (ball_speed - 2.2) ** 2
+        # 4. Discourage arm/pedestal collisions and overhead helicoptering
+        arm_contact = self._has_ball_arm_contact()
+        arm_hit_penalty = 0.0
+        if arm_contact:
+            self._arm_hits += 1
+            arm_hit_penalty = -1.5
 
-        # 5. Smoothness & servo-friendly regularization
+        whip_penalty = 0.0
+        if rel_rim_z > 0.14:
+            whip_penalty -= 0.15 * (rel_rim_z - 0.14) * 10.0
+        if ball_speed > 2.4:
+            whip_penalty -= 0.05 * (ball_speed - 2.4) ** 2
+
+        # 5. Gentle single-camera joint preference (never penalizes natural centrifugal arc
+        #    of shoulder_pan; only nudges shoulder_pan as primary pump in front_2d).
+        in_plane_penalty = 0.0
+        if self.obs_mode == "front_2d":
+            in_plane_penalty = -0.003 * float(action[1] ** 2 + action[2] ** 2)
+        elif self.obs_mode == "side_2d":
+            in_plane_penalty = -0.003 * float(action[0] ** 2)
+
+        # 6. Light smoothness & servo-friendly regularization (small enough that
+        #    even early exploration beats standing still; resonant pumping strongly dominates).
         action_delta = action - self._prev_action
-        smooth_penalty = -0.015 * float(np.dot(action_delta, action_delta))
-        action_mag_penalty = -0.005 * float(np.dot(action, action))
+        smooth_penalty = -0.0015 * float(np.dot(action_delta, action_delta))
+        action_mag_penalty = -0.0005 * float(np.dot(action, action))
 
         # Penalize hugging joint limits
         qpos = self.data.qpos[self._qpos_idx]
         limit_margin = np.minimum(qpos - self.joint_low, self.joint_high - qpos)
-        limit_penalty = -0.2 * float(np.sum(np.maximum(0.0, 0.08 - limit_margin)))
+        limit_penalty = -0.15 * float(np.sum(np.maximum(0.0, 0.08 - limit_margin)))
 
         reward = (
             height_progress
+            + swing_shaping
             + apex_reward
             + catch_hold_reward
+            + arm_hit_penalty
             + whip_penalty
+            + in_plane_penalty
             + smooth_penalty
             + action_mag_penalty
             + limit_penalty
@@ -407,6 +532,7 @@ class SO101KendamaEnv(gym.Env):
             "horiz_dist": horiz_dist,
             "min_apex_horiz_dist": self._min_apex_horiz_dist,
             "touched_cup": self._touched_cup,
+            "arm_hits": self._arm_hits,
         }
         return float(reward), caught, info
 
@@ -471,10 +597,11 @@ class SO101KendamaEnv(gym.Env):
 
         self._max_ball_rel_rim_z = -1.0
         self._touched_cup = False
+        self._arm_hits = 0
         self._min_apex_horiz_dist = np.inf
         self._prev_height_potential = 0.0
 
-        return self._get_obs(), {}
+        return self._get_obs(reset_history=True), {}
 
     def step(
         self, action: np.ndarray
@@ -521,9 +648,9 @@ class SO101KendamaEnv(gym.Env):
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)
 
-        obs = self._get_obs()
         reward, caught, info = self._compute_reward(act)
         self._prev_action = act.copy()
+        obs = self._get_obs()
 
         terminated = caught
         truncated = self.steps >= self.max_steps
