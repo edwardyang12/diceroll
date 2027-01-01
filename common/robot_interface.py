@@ -284,6 +284,11 @@ class SO101SafeRobot:
         obs = self.robot.get_observation()
         return {k: float(obs[k]) for k in JOINT_KEYS if k in obs}
 
+    def set_base_pose(self, pose: dict[str, float]) -> dict[str, float]:
+        """Set the reference base pose explicitly (e.g. from kendama_base_pose.json) without drift."""
+        self._base_pose = {k: float(v) for k, v in pose.items()}
+        return dict(self._base_pose)
+
     def record_base_pose(self) -> dict[str, float]:
         self._base_pose = self.get_joint_positions()
         self._last_cmd = dict(self._base_pose)
@@ -295,7 +300,11 @@ class SO101SafeRobot:
             return self.record_base_pose()
         return dict(self._base_pose)
 
-    def clip_action(self, target: dict[str, float]) -> dict[str, float]:
+    def clip_action(
+        self,
+        target: dict[str, float],
+        apply_auto_level: bool = True,
+    ) -> dict[str, float]:
         """Clamp joint targets to calibrated limits, wrist headroom, and 50 Hz speed cap."""
         ref = self._last_cmd or self.get_joint_positions()
         clipped: dict[str, float] = dict(ref)
@@ -312,7 +321,7 @@ class SO101SafeRobot:
             delta = max(-max_delta, min(max_delta, val - prev))
             clipped[key] = prev + delta
 
-        if self.safety.auto_level_wrist and self._base_pose is not None:
+        if apply_auto_level and self.safety.auto_level_wrist and self._base_pose is not None:
             d_lift = clipped["shoulder_lift.pos"] - self._base_pose["shoulder_lift.pos"]
             d_elbow = clipped["elbow_flex.pos"] - self._base_pose["elbow_flex.pos"]
             wrist_target = self._base_pose["wrist_flex.pos"] - (d_lift + d_elbow)
@@ -325,8 +334,12 @@ class SO101SafeRobot:
 
         return clipped
 
-    def send_action(self, target: dict[str, float]) -> dict[str, float]:
-        safe_cmd = self.clip_action(target)
+    def send_action(
+        self,
+        target: dict[str, float],
+        apply_auto_level: bool = True,
+    ) -> dict[str, float]:
+        safe_cmd = self.clip_action(target, apply_auto_level=apply_auto_level)
         self.robot.send_action(safe_cmd)
         self._last_cmd = safe_cmd
         return safe_cmd
@@ -339,11 +352,12 @@ class SO101SafeRobot:
             a = max(-1.0, min(1.0, float(action_norm[idx])))
             key = f"{joint}.pos"
             target[key] = ref[key] + a * self.safety.max_step_deg
-        return self.send_action(target)
+        return self.send_action(target, apply_auto_level=True)
 
     def move_smooth(self, target: dict[str, float], duration_s: float = 0.75) -> None:
-        """Linearly interpolate from current pose to target using busy-wait 50 Hz timing."""
+        """Linearly interpolate all 6 joints directly to `target` without auto-level drift."""
         start = self.get_joint_positions()
+        self._last_cmd = dict(start)
         steps = max(1, int(round(duration_s * self.safety.control_hz)))
         dt = self.safety.dt
         t0 = time.perf_counter()
@@ -354,8 +368,13 @@ class SO101SafeRobot:
                 k: start[k] + alpha * (target.get(k, start[k]) - start[k])
                 for k in start
             }
-            self.send_action(interp)
+            self.send_action(interp, apply_auto_level=False)
             busy_sleep_until(t0 + i * dt)
+
+        # Hold final exact target briefly so servos finish settling into the pose
+        for j in range(1, 6):
+            self.send_action(target, apply_auto_level=False)
+            busy_sleep_until(t0 + (steps + j) * dt)
 
     def return_to_base(self, duration_s: float = 0.6) -> None:
         if self._base_pose is not None:

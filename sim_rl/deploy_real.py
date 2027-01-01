@@ -37,7 +37,7 @@ import cv2
 import mujoco
 import numpy as np
 
-from common.ball_tracker import HSV_PRESETS, BallTracker
+from common.ball_tracker import HSV_PRESETS, VALID_BACKENDS, VALID_ROTATIONS, BallTracker
 from common.robot_interface import (
     ACTIVE_KENDAMA_JOINTS,
     DEFAULT_ROBOT_ID,
@@ -111,8 +111,15 @@ def calibrate_camera_plane(
     tracker: BallTracker,
     expected_drop_m: float,
     calib_file: Path,
+    robot: SO101SafeRobot | None = None,
+    fk: MuJoCoCupFK | None = None,
+    base_pose_keys: dict[str, float] | None = None,
+    base_active_deg: np.ndarray | None = None,
+    joint_signs: np.ndarray | None = None,
+    horiz_axis: int = 1,
+    horiz_sign: float = 1.0,
 ) -> dict[str, float]:
-    """2-click webcam calibration: click cup center, then hanging ball center."""
+    """2-click (+ optional 3rd panned cup click) webcam calibration."""
     clicks: list[tuple[int, int]] = []
 
     def _on_mouse(event, x, y, _flags, _param):
@@ -147,8 +154,131 @@ def calibrate_camera_plane(
 
     cup_u0, cup_v0 = clicks[0]
     ball_u0, ball_v0 = clicks[1]
-    pixel_drop = max(10.0, float(ball_v0 - cup_v0))
+    raw_pixel_drop = float(ball_v0 - cup_v0)
+    if raw_pixel_drop < 10.0:
+        print(
+            f"[Calib] WARNING: Hanging ball click (v={ball_v0}) is not below cup click (v={cup_v0}). "
+            "Your camera image may be upside down — retry with --rotate 180 (or --flip-vert) and --recalibrate-camera!"
+        )
+    pixel_drop = max(10.0, raw_pixel_drop)
     meters_per_pixel = expected_drop_m / pixel_drop
+
+    # Step 3: Auto-pan 45 deg to calibrate exact real lever-arm & camera perspective scale
+    fk_horiz_scale = 1.0
+    if (
+        robot is not None
+        and fk is not None
+        and base_pose_keys is not None
+        and base_active_deg is not None
+        and joint_signs is not None
+        and horiz_axis == 1
+    ):
+        pan_test_pose = dict(base_pose_keys)
+        pan_delta_deg = 45.0 * float(joint_signs[0])
+        pan_test_pose["shoulder_pan.pos"] = base_pose_keys["shoulder_pan.pos"] + pan_delta_deg
+        print("[Calib] Panning 45 deg to calibrate FK horizontal scale...")
+        robot.move_smooth(pan_test_pose, duration_s=0.9)
+        time.sleep(0.15)
+
+        joints = robot.get_joint_positions()
+        cur_deg = np.array([joints[f"{j}.pos"] for j in ACTIVE_KENDAMA_JOINTS], dtype=np.float64)
+        qpos_pan = np.deg2rad(cur_deg - base_active_deg) * joint_signs
+        fk_h_pan = float(fk.cup_delta_world(qpos_pan)[horiz_axis])
+
+        click3: list[tuple[int, int]] = []
+
+        def _on_mouse3(event, x, y, _flags, _param):
+            if event == cv2.EVENT_LBUTTONDOWN and len(click3) < 1:
+                click3.append((x, y))
+
+        win3 = "Camera Calibration 3/3: Click PANNED CUP CENTER (ESC to skip)"
+        cv2.namedWindow(win3)
+        cv2.setMouseCallback(win3, _on_mouse3)
+        try:
+            while len(click3) < 1:
+                frame, _ = tracker.read()
+                if frame is None:
+                    continue
+                cv2.putText(
+                    frame,
+                    "Click 3/3: PANNED CUP CENTER (calibrates FK reach/perspective)",
+                    (12, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (255, 0, 255),
+                    2,
+                )
+                cv2.drawMarker(frame, (int(cup_u0), int(cup_v0)), (255, 255, 0), cv2.MARKER_CROSS, 14, 2)
+                cv2.imshow(win3, frame)
+                if cv2.waitKey(1) & 0xFF == 27:
+                    break
+        finally:
+            cv2.destroyWindow(win3)
+            robot.move_smooth(base_pose_keys, duration_s=0.9)
+
+        if click3 and abs(fk_h_pan) > 0.02:
+            cup_u_pan, _ = click3[0]
+            actual_h_pan = horiz_sign * (float(cup_u_pan) - float(cup_u0)) * meters_per_pixel
+            raw_scale = actual_h_pan / fk_h_pan
+            if raw_scale < 0.0:
+                print(
+                    f"[Calib] WARNING: Panned cup moved opposite to FK (ratio={raw_scale:.2f})! "
+                    "Check --joint-signs or --flip-horiz."
+                )
+            else:
+                fk_horiz_scale = float(np.clip(raw_scale, 0.25, 1.75))
+                print(
+                    f"[Calib] Measured FK horizontal scale = {fk_horiz_scale:.3f} "
+                    f"(actual={actual_h_pan * 100:+.1f} cm vs sim FK={fk_h_pan * 100:+.1f} cm)"
+                )
+
+    # Step 4: Optional ignore zones (e.g. RGB PC case / monitor distractors)
+    exclude_rects: list[list[int]] = []
+    drag_start: list[tuple[int, int] | None] = [None]
+    drag_cur: list[tuple[int, int] | None] = [None]
+
+    def _on_mouse4(event, x, y, _flags, _param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            drag_start[0] = (x, y)
+            drag_cur[0] = (x, y)
+        elif event == cv2.EVENT_MOUSEMOVE and drag_start[0] is not None:
+            drag_cur[0] = (x, y)
+        elif event == cv2.EVENT_LBUTTONUP and drag_start[0] is not None:
+            x1, y1 = drag_start[0]
+            if abs(x - x1) >= 8 and abs(y - y1) >= 8:
+                exclude_rects.append([min(x1, x), min(y1, y), max(x1, x), max(y1, y)])
+            drag_start[0] = None
+            drag_cur[0] = None
+
+    win4 = "Camera Calibration 4/4 (Optional): Drag ignore boxes (Enter=done, c=clear)"
+    cv2.namedWindow(win4)
+    cv2.setMouseCallback(win4, _on_mouse4)
+    try:
+        while True:
+            frame, _ts, _seq = tracker.read_frame()
+            if frame is None:
+                continue
+            cv2.putText(
+                frame,
+                "Optional: Drag boxes over RGB PC / distractors (Enter=done, c=clear)",
+                (10, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (0, 255, 255),
+                2,
+            )
+            for x1, y1, x2, y2 in exclude_rects:
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            if drag_start[0] is not None and drag_cur[0] is not None:
+                cv2.rectangle(frame, drag_start[0], drag_cur[0], (0, 165, 255), 2)
+            cv2.imshow(win4, frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (13, 32, 27):  # Enter, Space, or Esc
+                break
+            if key == ord("c"):
+                exclude_rects.clear()
+    finally:
+        cv2.destroyWindow(win4)
 
     calib = {
         "cup_u0": float(cup_u0),
@@ -157,11 +287,16 @@ def calibrate_camera_plane(
         "ball_v0": float(ball_v0),
         "expected_drop_m": float(expected_drop_m),
         "meters_per_pixel": float(meters_per_pixel),
+        "fk_horiz_scale": float(fk_horiz_scale),
+        "rotate": int(tracker.rotate),
+        "flip_h": bool(tracker.flip_h),
+        "flip_v": bool(tracker.flip_v),
+        "exclude_rects": exclude_rects,
     }
     calib_file.write_text(json.dumps(calib, indent=2) + "\n", encoding="utf-8")
     print(
         f"[Calib] Saved {calib_file}: cup=({cup_u0}, {cup_v0}), "
-        f"scale={meters_per_pixel * 1000.0:.3f} mm/px"
+        f"scale={meters_per_pixel * 1000.0:.3f} mm/px, fk_horiz_scale={fk_horiz_scale:.3f}"
     )
     return calib
 
@@ -180,7 +315,42 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pitch-limit-deg", type=float, default=None, help="Auto-inferred from run_config.json if omitted")
 
     parser.add_argument("--camera", type=int, default=0, help="OpenCV camera index")
-    parser.add_argument("--color", choices=list(HSV_PRESETS), default="orange", help="Ball tape color")
+    parser.add_argument("--backend", choices=list(VALID_BACKENDS), default="auto", help="OpenCV camera backend (auto prefers MSMF for higher FPS)")
+    parser.add_argument("--width", type=int, default=640, help="Requested camera width")
+    parser.add_argument("--height", type=int, default=480, help="Requested camera height")
+    parser.add_argument("--color", choices=list(HSV_PRESETS), default="orange", help="Ball color preset")
+    parser.add_argument(
+        "--exposure",
+        type=float,
+        default=None,
+        help="Optional manual webcam exposure (on this webcam: -5 or -4 unlocks true 30 FPS & cuts motion blur)",
+    )
+    parser.add_argument(
+        "--gain",
+        type=float,
+        default=None,
+        help="Optional manual webcam gain (e.g. 255 to brighten short --exposure)",
+    )
+    parser.add_argument(
+        "--no-bg-sub",
+        action="store_true",
+        help="Disable automatic 1.5s pre-trial background distractor learning",
+    )
+    parser.add_argument(
+        "--exclude-rect",
+        action="append",
+        default=[],
+        help="Optional ignore box x1,y1,x2,y2 (repeatable, e.g. --exclude-rect 440,360,640,480)",
+    )
+    parser.add_argument(
+        "--rotate",
+        type=int,
+        choices=list(VALID_ROTATIONS),
+        default=0,
+        help="Rotate camera frames clockwise in degrees (use 180 if camera is upside down)",
+    )
+    parser.add_argument("--mirror-frame", action="store_true", help="Mirror camera frames horizontally before tracking/display")
+    parser.add_argument("--flip-vert", action="store_true", help="Flip camera frames vertically before tracking/display")
     parser.add_argument("--string-length", type=float, default=0.25, help="Physical string length (m)")
     parser.add_argument("--camera-calib", type=Path, default=Path("camera_calib.json"))
     parser.add_argument("--recalibrate-camera", action="store_true")
@@ -188,8 +358,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--joint-signs",
         type=str,
-        default="1,1,1",
-        help="Comma-separated sign multipliers (+1 or -1) for [pan, lift, elbow] sim-to-real alignment",
+        default="-1,1,1",
+        help="Comma-separated sign multipliers (+1 or -1) for [pan, lift, elbow] sim-to-real alignment (SO-101 default: -1,1,1)",
     )
 
     parser.add_argument("--hz", type=float, default=50.0)
@@ -197,7 +367,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trials", type=int, default=20)
     parser.add_argument("--dry-run", action="store_true", help="Read sensors & print actions without moving servos")
     parser.add_argument("--show-preview", action="store_true", help="Show OpenCV tracking preview window")
+    parser.add_argument(
+        "--video-dir",
+        type=Path,
+        default=Path("runs/real_videos"),
+        help="Directory to save per-trial MP4 replay videos (buffered in RAM to avoid 50 Hz loop jitter)",
+    )
+    parser.add_argument("--no-record-video", action="store_true", help="Disable MP4 replay video capture")
     return parser.parse_args()
+
+
+def save_trial_video(frames: list[np.ndarray], duration_s: float, out_path: Path) -> None:
+    """Encode buffered HUD frames to MP4 at the true measured loop FPS."""
+    if not frames:
+        return
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames[0].shape[:2]
+    fps = float(np.clip(len(frames) / max(0.1, duration_s), 5.0, 60.0))
+    writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    try:
+        for f in frames:
+            writer.write(f)
+    finally:
+        writer.release()
+    print(f"[Video] Saved replay to {out_path} ({len(frames)} frames @ {fps:.1f} FPS)")
 
 
 def main() -> None:
@@ -248,8 +441,12 @@ def main() -> None:
         robot_id=args.robot_id,
         control_hz=args.hz,
         max_speed_deg_s=max_speed_deg_s,
+        hw_max_relative_target_deg=25.0,
     )
-    # Also tighten real-robot shoulder_lift & elbow_flex limits to match trained +/- pitch_limit_deg around base_pose
+    # Match trained sim excursion envelope around base_pose: pan +/-75 deg, lift/elbow +/-pitch_limit_deg
+    pan_lo, pan_hi = safety.joint_limits_deg["shoulder_pan"]
+    b_pan = base_pose_by_name["shoulder_pan"]
+    safety.joint_limits_deg["shoulder_pan"] = (max(pan_lo, b_pan - 75.0), min(pan_hi, b_pan + 75.0))
     for pj in ("shoulder_lift", "elbow_flex"):
         cal_lo, cal_hi = safety.joint_limits_deg[pj]
         b = base_pose_by_name[pj]
@@ -259,52 +456,131 @@ def main() -> None:
     steps_per_trial = int(round(args.duration * args.hz))
 
     with SO101SafeRobot(port=args.port, robot_id=args.robot_id, safety=safety) as robot, BallTracker(
-        camera_index=args.camera, color=args.color, fps=60
+        camera_index=args.camera,
+        color=args.color,
+        width=args.width,
+        height=args.height,
+        fps=60,
+        rotate=args.rotate,
+        flip_h=args.mirror_frame,
+        flip_v=args.flip_vert,
+        exposure=args.exposure,
+        gain=args.gain,
+        backend=args.backend,
     ) as tracker:
+        print(f"[Camera] Opened index={args.camera} via {tracker.backend_used.upper()} ({args.width}x{args.height})")
+        robot.set_base_pose(base_pose_keys)
         if not args.dry_run:
-            print("Moving smoothly to kendama base pose...")
-            robot.move_smooth(base_pose_keys, duration_s=1.0)
-        robot.record_base_pose()
+            print("Moving smoothly to exact kendama base pose...")
+            robot.move_smooth(base_pose_keys, duration_s=1.2)
+            # Re-anchor _last_cmd to the exact configured pose (prevents drift across trials)
+            robot._last_cmd = dict(base_pose_keys)
+
+        session_ts = int(time.time())
+        record_video = not args.no_record_video
 
         expected_drop_m = fk.cup_center_to_anchor_z + args.string_length
         if args.recalibrate_camera or not args.camera_calib.is_file():
-            calib = calibrate_camera_plane(tracker, expected_drop_m, args.camera_calib)
+            calib = calibrate_camera_plane(
+                tracker,
+                expected_drop_m,
+                args.camera_calib,
+                robot=(None if args.dry_run else robot),
+                fk=fk,
+                base_pose_keys=base_pose_keys,
+                base_active_deg=base_active_deg,
+                joint_signs=joint_signs,
+                horiz_axis=horiz_axis,
+                horiz_sign=horiz_sign,
+            )
         else:
             calib = json.loads(args.camera_calib.read_text(encoding="utf-8"))
-            print(f"[Calib] Loaded {args.camera_calib} (scale={calib['meters_per_pixel'] * 1000.0:.3f} mm/px)")
+            print(
+                f"[Calib] Loaded {args.camera_calib} "
+                f"(scale={calib['meters_per_pixel'] * 1000.0:.3f} mm/px, "
+                f"fk_horiz_scale={calib.get('fk_horiz_scale', 1.0):.3f})"
+            )
+            saved_orient = (
+                int(calib.get("rotate", 0)),
+                bool(calib.get("flip_h", False)),
+                bool(calib.get("flip_v", False)),
+            )
+            cur_orient = (int(args.rotate), bool(args.mirror_frame), bool(args.flip_vert))
+            if saved_orient != cur_orient:
+                print(
+                    f"[Calib] WARNING: saved orientation {saved_orient} != current {cur_orient}. "
+                    "Re-run with --recalibrate-camera to update cup/ball pixel calibration."
+                )
 
         cup_u0 = float(calib["cup_u0"])
         cup_v0 = float(calib["cup_v0"])
+        ball_u0 = float(calib.get("ball_u0", cup_u0))
+        ball_v0 = float(calib.get("ball_v0", cup_v0 + expected_drop_m / max(1e-6, float(calib["meters_per_pixel"]))))
         mpp = float(calib["meters_per_pixel"])
+        fk_horiz_scale = float(calib.get("fk_horiz_scale", 1.0))
         tracker.meters_per_pixel = mpp
+        max_tether_px = (expected_drop_m + 0.12) / max(1e-6, mpp)
+
+        rects: list[tuple[int, int, int, int]] = [
+            (int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in calib.get("exclude_rects", []) if len(r) == 4
+        ]
+        for spec in args.exclude_rect:
+            parts = [int(v.strip()) for v in spec.split(",")]
+            if len(parts) != 4:
+                raise ValueError(f"Invalid --exclude-rect '{spec}'; expected x1,y1,x2,y2.")
+            rects.append((parts[0], parts[1], parts[2], parts[3]))
+        if rects:
+            tracker.set_exclude_rects(rects)
+            print(f"[Tracker] Active ignore boxes: {rects}")
+
+        if not args.no_bg_sub:
+            print("[Tracker] Learning static & flickering background distractors (1.5s, keep ball hanging still)...")
+            n_bg = tracker.capture_background(duration_s=1.5, protect_circle=(ball_u0, ball_v0, 44.0))
+            print(
+                f"[Tracker] Background learned from {n_bg} frames "
+                f"(camera ~{tracker.camera_fps:.1f} FPS, ball protected at ({ball_u0:.0f},{ball_v0:.0f}))."
+            )
 
         for trial in range(1, args.trials + 1):
             print(f"\n[Trial {trial}/{args.trials}] Position ball hanging still.")
             input("Press Enter to start 50 Hz RL control (Ctrl+C to abort)...")
 
+            if not args.dry_run:
+                robot._last_cmd = dict(base_pose_keys)
+            tracker.reset_track(prior_px=(ball_u0, ball_v0))
             prev_qpos = np.zeros(3, dtype=np.float64)
             qvel = np.zeros(3, dtype=np.float64)
             prev_action = np.zeros(3, dtype=np.float32)
             obs_history: deque[np.ndarray] = deque(maxlen=max(1, history_len))
             last_ball_rel = np.array([0.0, -expected_drop_m], dtype=np.float64)
+            recorded_frames: list[np.ndarray] = []
+            det_steps = 0
             t_start = time.perf_counter()
+            prev_step_t = t_start
 
             for step in range(steps_per_trial):
+                step_now = time.perf_counter()
                 joints = robot.get_joint_positions()
                 cur_deg = np.array([joints[f"{j}.pos"] for j in ACTIVE_KENDAMA_JOINTS], dtype=np.float64)
                 qpos = np.deg2rad(cur_deg - base_active_deg) * joint_signs
 
                 if step > 0:
-                    raw_qvel = (qpos - prev_qpos) / dt
+                    step_dt = float(np.clip(step_now - prev_step_t, 0.005, 0.1))
+                    raw_qvel = (qpos - prev_qpos) / step_dt
                     qvel = 0.5 * raw_qvel + 0.5 * qvel
                 prev_qpos = qpos
+                prev_step_t = step_now
 
-                frame, ball = tracker.read()
                 cup_delta = fk.cup_delta_world(qpos)
-                cup_h_m = float(cup_delta[horiz_axis])
+                cup_h_m = float(cup_delta[horiz_axis]) * fk_horiz_scale
                 cup_z_m = float(cup_delta[2])
+                fk_u = cup_u0 + horiz_sign * cup_h_m / mpp
+                fk_v = cup_v0 - cup_z_m / mpp
+
+                frame, ball = tracker.read(cup_px=(fk_u, fk_v), max_tether_px=max_tether_px)
 
                 if ball.detected:
+                    det_steps += 1
                     ball_h_m = horiz_sign * (ball.x_px - cup_u0) * mpp
                     ball_z_m = (cup_v0 - ball.y_px) * mpp
                     ball_rel_h = ball_h_m - cup_h_m
@@ -368,17 +644,61 @@ def main() -> None:
                 else:
                     robot.send_normalized_delta(robot_action.tolist())
 
-                if args.show_preview and frame is not None:
+                if (args.show_preview or record_video) and frame is not None:
+                    vis = frame.copy() if record_video else frame
+                    # Static base cup crosshair (cyan) + live FK-predicted cup center (magenta)
+                    cv2.drawMarker(
+                        vis,
+                        (int(cup_u0), int(cup_v0)),
+                        (255, 255, 0),
+                        cv2.MARKER_CROSS,
+                        14,
+                        2,
+                    )
+                    cv2.drawMarker(
+                        vis,
+                        (int(round(fk_u)), int(round(fk_v))),
+                        (255, 0, 255),
+                        cv2.MARKER_TILTED_CROSS,
+                        14,
+                        2,
+                    )
+                    t_now = time.perf_counter() - t_start
                     if ball.detected:
-                        cv2.circle(frame, (int(ball.x_px), int(ball.y_px)), int(ball.radius_px), (0, 255, 0), 2)
-                    cv2.imshow("SO-101 Real RL Deploy", frame)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        break
+                        cv2.circle(vis, (int(ball.x_px), int(ball.y_px)), int(ball.radius_px), (0, 255, 0), 2)
+                        status_txt = f"t={t_now:4.2f}s DET rel=({ball_rel_h:+.3f},{ball_rel_z:+.3f})m"
+                        status_col = (0, 255, 0)
+                    else:
+                        status_txt = f"t={t_now:4.2f}s NO BALL DETECTED"
+                        status_col = (0, 0, 255)
+                    act_txt = f"act=({robot_action[0]:+.2f},{robot_action[1]:+.2f},{robot_action[2]:+.2f}) vel=({ball_vh_m:+.2f},{ball_vz_m:+.2f})"
+                    cv2.putText(vis, status_txt, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 0, 0), 3)
+                    cv2.putText(vis, status_txt, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, status_col, 2)
+                    cv2.putText(vis, act_txt, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 0), 3)
+                    cv2.putText(vis, act_txt, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
+                    if record_video:
+                        recorded_frames.append(vis)
+                    if args.show_preview:
+                        cv2.imshow("SO-101 Real RL Deploy", vis)
+                        if cv2.waitKey(1) & 0xFF == ord("q"):
+                            break
 
                 busy_sleep_until(t_start + (step + 1) * dt)
 
+            trial_elapsed = time.perf_counter() - t_start
+            print(
+                f"[Trial {trial}] Loop: {steps_per_trial / max(1e-3, trial_elapsed):.1f} Hz "
+                f"(cam ~{tracker.camera_fps:.1f} FPS), ball detected {det_steps}/{steps_per_trial} "
+                f"({100.0 * det_steps / max(1, steps_per_trial):.1f}%)"
+            )
             if not args.dry_run:
-                robot.move_smooth(base_pose_keys, duration_s=0.8)
+                robot.move_smooth(base_pose_keys, duration_s=1.2)
+                robot._last_cmd = dict(base_pose_keys)
+
+            if record_video and recorded_frames:
+                tag = "dry" if args.dry_run else f"trial_{trial:02d}"
+                video_out = args.video_dir / f"real_{session_ts}_{tag}.mp4"
+                save_trial_video(recorded_frames, trial_elapsed, video_out)
 
             if args.dry_run:
                 break
