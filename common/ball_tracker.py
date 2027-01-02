@@ -99,6 +99,7 @@ class BallTracker:
         threaded: bool = True,
         exposure: float | None = None,
         gain: float | None = None,
+        digital_gain: float = 1.0,
         exclude_rects: list[tuple[int, int, int, int]] | None = None,
         backend: str = "auto",
     ) -> None:
@@ -133,6 +134,7 @@ class BallTracker:
         self.threaded = threaded
         self.exposure = exposure
         self.gain = gain
+        self.digital_gain = float(digital_gain)
         self.backend = backend
         self.backend_used: str = ""
         self.exclude_rects: list[tuple[int, int, int, int]] = list(exclude_rects or [])
@@ -301,17 +303,51 @@ class BallTracker:
             frame_bgr = cv2.flip(frame_bgr, 1)
         elif self.flip_v:
             frame_bgr = cv2.flip(frame_bgr, 0)
+
+        if self.digital_gain != 1.0:
+            frame_bgr = cv2.convertScaleAbs(frame_bgr, alpha=self.digital_gain, beta=0)
         return frame_bgr
 
     def _capture_loop(self) -> None:
-        assert self._cap is not None
         ts_window: deque[float] = deque(maxlen=30)
+        consec_fails = 0
         while not self._stop_event.is_set():
-            ok, raw = self._cap.read()
+            cap = self._cap
+            if cap is None:
+                time.sleep(0.01)
+                continue
+            ok, raw = cap.read()
             now = time.perf_counter()
             if not ok or raw is None:
-                time.sleep(0.002)
+                consec_fails += 1
+                if consec_fails == 25:
+                    print(
+                        f"[Camera] Stream dropped ({self.backend_used.upper()}); attempting reconnect...",
+                        flush=True,
+                    )
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    new_cap, first = self._try_open_backend(
+                        self.backend_used or "dshow",
+                        cv2.CAP_MSMF if self.backend_used == "msmf" else cv2.CAP_DSHOW,
+                    )
+                    if new_cap is not None:
+                        self._cap = new_cap
+                        consec_fails = 0
+                        ts_window.clear()
+                        if first is not None:
+                            with self._lock:
+                                self._latest_raw = first
+                                self._latest_ts = time.perf_counter()
+                                self._latest_seq += 1
+                        print("[Camera] Reconnected.", flush=True)
+                    else:
+                        self._cap = None
+                time.sleep(0.01)
                 continue
+            consec_fails = 0
             ts_window.append(now)
             if len(ts_window) >= 2:
                 span = ts_window[-1] - ts_window[0]
@@ -347,6 +383,19 @@ class BallTracker:
         if not ok or first is None:
             cap.release()
             return None, None
+        # Re-apply manual exposure & gain AFTER stream start: some Windows DSHOW UVC drivers
+        # reset hardware gain back to 0 when the filter graph starts on the first read().
+        if self.exposure is not None or self.gain is not None:
+            if self.exposure is not None:
+                ae_manual = 1.0 if backend_name == "msmf" else 0.25
+                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, ae_manual)
+                cap.set(cv2.CAP_PROP_EXPOSURE, float(self.exposure))
+            if self.gain is not None:
+                cap.set(cv2.CAP_PROP_GAIN, float(self.gain))
+            for _ in range(3):
+                ok2, f2 = cap.read()
+                if ok2 and f2 is not None:
+                    first = f2
         return cap, first
 
     def open(self) -> None:
@@ -454,7 +503,10 @@ class BallTracker:
                 mask |= cv2.inRange(hsv, np.array(lo, dtype=np.uint8), np.array(hi, dtype=np.uint8))
 
         self._apply_exclusions(mask, fg_diff)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._open_kernel)
+        # Keep relaxed local-gate masks un-eroded so thin motion-blurred streaks survive;
+        # strict global masks still apply MORPH_OPEN to reject isolated background speckles.
+        if mode == "strict":
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._open_kernel)
         close_k = self._close_kernel if mode == "strict" else self._close_kernel_relaxed
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_k)
         return mask
@@ -467,7 +519,7 @@ class BallTracker:
         gate_r: float,
         cup_px: tuple[float, float] | None,
         max_tether_px: float | None,
-        min_area: float = 25.0,
+        min_area: float = 16.0,
         max_area: float = 1600.0,
     ) -> tuple[float, float, float] | None:
         h, w = mask.shape[:2]
@@ -548,7 +600,7 @@ class BallTracker:
                     frame_h - 1.0,
                 )
             )
-            gate_r = min(210.0, 55.0 + 1800.0 * dt_track)
+            gate_r = min(280.0, 65.0 + 2200.0 * dt_track)
         else:
             gate_r = float("inf")
 
@@ -577,9 +629,9 @@ class BallTracker:
                 if best_circle is not None:
                     self.last_mask = mask_rel | mask_mb
 
-        # PASS 2: Global strict re-acquisition (only if unseeded or lost >= 0.30s)
+        # PASS 2: Global strict re-acquisition (if unseeded or lost >= 0.12s)
         allow_global = (not use_gate) or (
-            self._lost_since is not None and (now - self._lost_since) >= 0.30
+            self._lost_since is not None and (now - self._lost_since) >= 0.12
         )
         if best_circle is None and allow_global:
             mask_strict = self._build_mask(frame_bgr, blurred, hsv, fg_diff, mode="strict")
@@ -757,6 +809,7 @@ def main() -> None:
     parser.add_argument("--flip-v", action="store_true", help="Flip image vertically")
     parser.add_argument("--exposure", type=float, default=None, help="Manual camera exposure (try -5 or -4 for crisp 30 FPS on this webcam)")
     parser.add_argument("--gain", type=float, default=None, help="Optional manual camera gain (e.g. 255 with short --exposure)")
+    parser.add_argument("--digital-gain", type=float, default=1.0, help="Fast software brightness multiplier (e.g. 2.0-2.5) that preserves hue/saturation at 30 FPS")
     parser.add_argument("--min-radius", type=float, default=5.0)
     parser.add_argument("--max-radius", type=float, default=None)
     parser.add_argument("--bg-sub", action="store_true", help="Capture 1.5s background on startup (hold ball out of view or still)")
@@ -777,6 +830,7 @@ def main() -> None:
         flip_v=args.flip_v,
         exposure=args.exposure,
         gain=args.gain,
+        digital_gain=args.digital_gain,
         backend=args.backend,
     )
 

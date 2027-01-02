@@ -251,7 +251,7 @@ def main() -> None:
     parser.add_argument("--freq", type=float, default=0.90)
     parser.add_argument("--amp", type=float, default=25.0)
     parser.add_argument("--model", type=Path, default=Path("runs/ppo_kendama/best/best_model.zip"))
-    parser.add_argument("--vecnorm", type=Path, default=Path("runs/ppo_kendama/best_vec_normalize.pkl"))
+    parser.add_argument("--vecnorm", type=Path, default=None, help="Auto-located next to --model if omitted")
     parser.add_argument("--episodes", type=int, default=20)
     parser.add_argument("--no-domain-rand", action="store_true")
     parser.add_argument("--render", action="store_true")
@@ -272,10 +272,21 @@ def main() -> None:
             safety_margin_deg=args.safety_margin_deg,
         )
     else:
+        vecnorm_path = args.vecnorm
+        if vecnorm_path is None:
+            for cand in (
+                args.model.parent / "best_vec_normalize.pkl",
+                args.model.parent.parent / "best_vec_normalize.pkl",
+                args.model.parent / "vec_normalize.pkl",
+                args.model.parent.parent / "vec_normalize.pkl",
+            ):
+                if cand.is_file():
+                    vecnorm_path = cand
+                    break
         run_ppo_eval(
             xml_path=args.xml,
             model_path=args.model,
-            vecnorm_path=args.vecnorm,
+            vecnorm_path=vecnorm_path,
             episodes=args.episodes,
             domain_rand=not args.no_domain_rand,
             render=args.render,

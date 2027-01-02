@@ -340,9 +340,13 @@ class SO101SafeRobot:
         apply_auto_level: bool = True,
     ) -> dict[str, float]:
         safe_cmd = self.clip_action(target, apply_auto_level=apply_auto_level)
-        self.robot.send_action(safe_cmd)
-        self._last_cmd = safe_cmd
-        return safe_cmd
+        sent = self.robot.send_action(safe_cmd)
+        # Sync _last_cmd to what LeRobot actually sent so hardware clamping never causes integrator windup.
+        if isinstance(sent, dict):
+            self._last_cmd = {k: float(sent.get(k, v)) for k, v in safe_cmd.items()}
+        else:
+            self._last_cmd = safe_cmd
+        return dict(self._last_cmd)
 
     def send_normalized_delta(self, action_norm: list[float] | tuple[float, ...]) -> dict[str, float]:
         """Map a 3D RL action in [-1, 1] to velocity-capped [pan, lift, elbow] targets."""

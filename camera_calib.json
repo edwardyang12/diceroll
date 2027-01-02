@@ -1,20 +1,27 @@
 {
-  "cup_u0": 310.0,
-  "cup_v0": 97.0,
-  "ball_u0": 322.0,
-  "ball_v0": 435.0,
-  "expected_drop_m": 0.29300000000000004,
-  "meters_per_pixel": 0.0008668639053254439,
-  "fk_horiz_scale": 0.5688383598534033,
+  "cup_u0": 300.0,
+  "cup_v0": 109.0,
+  "ball_u0": 312.0,
+  "ball_v0": 375.0,
+  "expected_drop_m": 0.32000000000000006,
+  "meters_per_pixel": 0.0012030075187969926,
+  "fk_horiz_scale": 1.0171793023804412,
+  "fk_vert_scale": 0.6046986599259006,
   "rotate": 0,
   "flip_h": false,
   "flip_v": false,
   "exclude_rects": [
     [
-      498,
-      9,
-      634,
-      173
+      416,
+      27,
+      538,
+      149
+    ],
+    [
+      452,
+      251,
+      512,
+      413
     ]
   ]
 }

@@ -232,6 +232,77 @@ def calibrate_camera_plane(
                     f"(actual={actual_h_pan * 100:+.1f} cm vs sim FK={fk_h_pan * 100:+.1f} cm)"
                 )
 
+    # Step 3b: Auto-pitch lift/elbow +12 deg (auto-leveled wrist) to calibrate vertical FK scale
+    fk_vert_scale = 1.0
+    if (
+        robot is not None
+        and fk is not None
+        and base_pose_keys is not None
+        and base_active_deg is not None
+        and joint_signs is not None
+    ):
+        pitch_test_pose = dict(base_pose_keys)
+        d_lift = 12.0 * float(joint_signs[1])
+        d_elbow = 12.0 * float(joint_signs[2])
+        pitch_test_pose["shoulder_lift.pos"] = base_pose_keys["shoulder_lift.pos"] + d_lift
+        pitch_test_pose["elbow_flex.pos"] = base_pose_keys["elbow_flex.pos"] + d_elbow
+        if "wrist_flex.pos" in pitch_test_pose:
+            pitch_test_pose["wrist_flex.pos"] = base_pose_keys["wrist_flex.pos"] - (d_lift + d_elbow)
+        print("[Calib] Pitching lift/elbow +12 deg to calibrate FK vertical scale...")
+        robot.move_smooth(pitch_test_pose, duration_s=0.8)
+        time.sleep(0.15)
+
+        joints = robot.get_joint_positions()
+        cur_deg = np.array([joints[f"{j}.pos"] for j in ACTIVE_KENDAMA_JOINTS], dtype=np.float64)
+        qpos_pitch = np.deg2rad(cur_deg - base_active_deg) * joint_signs
+        fk_z_pitch = float(fk.cup_delta_world(qpos_pitch)[2])
+
+        click3b: list[tuple[int, int]] = []
+
+        def _on_mouse3b(event, x, y, _flags, _param):
+            if event == cv2.EVENT_LBUTTONDOWN and len(click3b) < 1:
+                click3b.append((x, y))
+
+        win3b = "Camera Calibration 3b: Click PITCHED CUP CENTER (ESC to skip)"
+        cv2.namedWindow(win3b)
+        cv2.setMouseCallback(win3b, _on_mouse3b)
+        try:
+            while len(click3b) < 1:
+                frame, _ts, _seq = tracker.read_frame()
+                if frame is None:
+                    continue
+                cv2.putText(
+                    frame,
+                    "Click PITCHED CUP CENTER (calibrates FK vertical scale, ESC=skip)",
+                    (12, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (255, 0, 255),
+                    2,
+                )
+                cv2.drawMarker(frame, (int(cup_u0), int(cup_v0)), (255, 255, 0), cv2.MARKER_CROSS, 14, 2)
+                cv2.imshow(win3b, frame)
+                if cv2.waitKey(1) & 0xFF == 27:
+                    break
+        finally:
+            cv2.destroyWindow(win3b)
+            robot.move_smooth(base_pose_keys, duration_s=0.8)
+
+        if click3b and abs(fk_z_pitch) > 0.01:
+            _, cup_v_pitch = click3b[0]
+            actual_z_pitch = (float(cup_v0) - float(cup_v_pitch)) * meters_per_pixel
+            raw_v_scale = actual_z_pitch / fk_z_pitch
+            if raw_v_scale < 0.0:
+                print(
+                    f"[Calib] WARNING: Pitched cup moved vertically opposite to sim FK (ratio={raw_v_scale:.2f})! "
+                    "Applying measured scale for visual/obs alignment, but consider matching kendama.xml to your base pose."
+                )
+            fk_vert_scale = float(np.clip(raw_v_scale, -1.5, 1.75))
+            print(
+                f"[Calib] Measured FK vertical scale = {fk_vert_scale:.3f} "
+                f"(actual={actual_z_pitch * 100:+.1f} cm vs sim FK={fk_z_pitch * 100:+.1f} cm)"
+            )
+
     # Step 4: Optional ignore zones (e.g. RGB PC case / monitor distractors)
     exclude_rects: list[list[int]] = []
     drag_start: list[tuple[int, int] | None] = [None]
@@ -288,6 +359,7 @@ def calibrate_camera_plane(
         "expected_drop_m": float(expected_drop_m),
         "meters_per_pixel": float(meters_per_pixel),
         "fk_horiz_scale": float(fk_horiz_scale),
+        "fk_vert_scale": float(fk_vert_scale),
         "rotate": int(tracker.rotate),
         "flip_h": bool(tracker.flip_h),
         "flip_v": bool(tracker.flip_v),
@@ -296,7 +368,8 @@ def calibrate_camera_plane(
     calib_file.write_text(json.dumps(calib, indent=2) + "\n", encoding="utf-8")
     print(
         f"[Calib] Saved {calib_file}: cup=({cup_u0}, {cup_v0}), "
-        f"scale={meters_per_pixel * 1000.0:.3f} mm/px, fk_horiz_scale={fk_horiz_scale:.3f}"
+        f"scale={meters_per_pixel * 1000.0:.3f} mm/px, "
+        f"fk_horiz_scale={fk_horiz_scale:.3f}, fk_vert_scale={fk_vert_scale:.3f}"
     )
     return calib
 
@@ -332,6 +405,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional manual webcam gain (e.g. 255 to brighten short --exposure)",
     )
     parser.add_argument(
+        "--digital-gain",
+        type=float,
+        default=1.0,
+        help="Fast software brightness multiplier (e.g. 2.0-2.5) that preserves hue/saturation at 30 FPS",
+    )
+    parser.add_argument(
         "--no-bg-sub",
         action="store_true",
         help="Disable automatic 1.5s pre-trial background distractor learning",
@@ -351,7 +430,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mirror-frame", action="store_true", help="Mirror camera frames horizontally before tracking/display")
     parser.add_argument("--flip-vert", action="store_true", help="Flip camera frames vertically before tracking/display")
-    parser.add_argument("--string-length", type=float, default=0.25, help="Physical string length (m)")
+    parser.add_argument("--string-length", type=float, default=0.277, help="Physical string length (m; 0.277 m -> 32 cm cup-to-ball center)")
     parser.add_argument("--camera-calib", type=Path, default=Path("camera_calib.json"))
     parser.add_argument("--recalibrate-camera", action="store_true")
     parser.add_argument("--flip-horiz", action="store_true", help="Negate camera horizontal axis if mounted opposite")
@@ -441,12 +520,12 @@ def main() -> None:
         robot_id=args.robot_id,
         control_hz=args.hz,
         max_speed_deg_s=max_speed_deg_s,
-        hw_max_relative_target_deg=25.0,
+        hw_max_relative_target_deg=40.0,
     )
-    # Match trained sim excursion envelope around base_pose: pan +/-75 deg, lift/elbow +/-pitch_limit_deg
+    # Match trained sim excursion envelope around base_pose: pan +/-55 deg, lift/elbow +/-pitch_limit_deg
     pan_lo, pan_hi = safety.joint_limits_deg["shoulder_pan"]
     b_pan = base_pose_by_name["shoulder_pan"]
-    safety.joint_limits_deg["shoulder_pan"] = (max(pan_lo, b_pan - 75.0), min(pan_hi, b_pan + 75.0))
+    safety.joint_limits_deg["shoulder_pan"] = (max(pan_lo, b_pan - 55.0), min(pan_hi, b_pan + 55.0))
     for pj in ("shoulder_lift", "elbow_flex"):
         cal_lo, cal_hi = safety.joint_limits_deg[pj]
         b = base_pose_by_name[pj]
@@ -466,6 +545,7 @@ def main() -> None:
         flip_v=args.flip_vert,
         exposure=args.exposure,
         gain=args.gain,
+        digital_gain=args.digital_gain,
         backend=args.backend,
     ) as tracker:
         print(f"[Camera] Opened index={args.camera} via {tracker.backend_used.upper()} ({args.width}x{args.height})")
@@ -498,7 +578,8 @@ def main() -> None:
             print(
                 f"[Calib] Loaded {args.camera_calib} "
                 f"(scale={calib['meters_per_pixel'] * 1000.0:.3f} mm/px, "
-                f"fk_horiz_scale={calib.get('fk_horiz_scale', 1.0):.3f})"
+                f"fk_horiz_scale={calib.get('fk_horiz_scale', 1.0):.3f}, "
+                f"fk_vert_scale={calib.get('fk_vert_scale', 1.0):.3f})"
             )
             saved_orient = (
                 int(calib.get("rotate", 0)),
@@ -518,6 +599,7 @@ def main() -> None:
         ball_v0 = float(calib.get("ball_v0", cup_v0 + expected_drop_m / max(1e-6, float(calib["meters_per_pixel"]))))
         mpp = float(calib["meters_per_pixel"])
         fk_horiz_scale = float(calib.get("fk_horiz_scale", 1.0))
+        fk_vert_scale = float(calib.get("fk_vert_scale", 1.0))
         tracker.meters_per_pixel = mpp
         max_tether_px = (expected_drop_m + 0.12) / max(1e-6, mpp)
 
@@ -573,7 +655,7 @@ def main() -> None:
 
                 cup_delta = fk.cup_delta_world(qpos)
                 cup_h_m = float(cup_delta[horiz_axis]) * fk_horiz_scale
-                cup_z_m = float(cup_delta[2])
+                cup_z_m = float(cup_delta[2]) * fk_vert_scale
                 fk_u = cup_u0 + horiz_sign * cup_h_m / mpp
                 fk_v = cup_v0 - cup_z_m / mpp
 

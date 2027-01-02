@@ -30,7 +30,7 @@
     </default>
     <default class="cup_wall">
       <geom type="box" size="0.004 0.0102 0.0385" material="cup_mat" mass="0.0018"
-            contype="1" conaffinity="4" friction="0.50 0.005 0.0001" solref="0.008 0.95"/>
+            contype="1" conaffinity="4" friction="0.50 0.005 0.0001" solref="0.008 0.70"/>
     </default>
   </default>
 
@@ -55,35 +55,37 @@
         <geom name="pan_servo" type="box" pos="0.015 0 0.028" size="0.032 0.022 0.028"
               material="servo_mat" mass="0.095" contype="2" conaffinity="4" solref="0.008 0.95"/>
 
-        <!-- Joint 2: shoulder_lift (Y-axis pitch) -->
+        <!-- Joint 2: shoulder_lift (Y-axis pitch, real backward-pitched base pose ~20cm cup reach) -->
         <body name="upper_arm" pos="0.038 0 0.054">
           <joint name="shoulder_lift" type="hinge" axis="0 1 0" range="-1.40 1.40"/>
-          <geom name="upper_arm_link" type="capsule" fromto="0 0 0 0.080 0 0.085" size="0.016"
+          <geom name="upper_arm_link" type="capsule" fromto="0 0 0 -0.036 0 0.110" size="0.016"
                 class="arm_link" mass="0.115"/>
 
           <!-- Joint 3: elbow_flex (Y-axis pitch) -->
-          <body name="forearm" pos="0.080 0 0.085">
+          <body name="forearm" pos="-0.036 0 0.110">
             <joint name="elbow_flex" type="hinge" axis="0 1 0" range="-1.40 1.40"/>
-            <geom name="elbow_servo" type="box" pos="0.012 0 0" size="0.022 0.018 0.020"
+            <geom name="elbow_servo" type="box" pos="0.010 0 0" size="0.022 0.018 0.020"
                   material="servo_mat" mass="0.075" contype="2" conaffinity="4" solref="0.008 0.95"/>
-            <geom name="forearm_link" type="capsule" fromto="0 0 0 0.135 0 -0.020" size="0.014"
+            <geom name="forearm_link" type="capsule" fromto="0 0 0 0.132 0 0.025" size="0.014"
                   class="arm_link" mass="0.095"/>
 
             <!-- Joint 4: wrist_flex (Y-axis pitch, auto-leveled to keep cup upright) -->
-            <body name="wrist_body" pos="0.135 0 -0.020">
+            <body name="wrist_body" pos="0.132 0 0.025">
               <joint name="wrist_flex" type="hinge" axis="0 1 0" range="-1.57 1.57"/>
+              <geom name="wrist_servo" type="box" pos="0.0 0 0" size="0.018 0.016 0.018"
+                    material="servo_mat" mass="0.045" contype="2" conaffinity="4" solref="0.008 0.95"/>
               <geom name="wrist_mount" type="capsule" fromto="0 0 0 0.042 0 0" size="0.012"
-                    class="arm_link" mass="0.045"/>
+                    class="arm_link" mass="0.025"/>
 
               <!-- Hollow flared cup (~8.8 cm rim diameter, ~6.8 cm base, 7.6 cm depth) -->
-              <body name="cup_body" pos="0.065 0 0">
+              <body name="cup_body" pos="0.068 0 0">
                 <site name="cup_center" pos="0 0 0" size="0.004" rgba="0 0.8 0 0.5"/>
                 <site name="cup_rim_center" pos="0 0 0.038" size="0.004" rgba="0 0.6 1 0.5"/>
                 <site name="string_anchor_cup" pos="0 0 -0.043" size="0.003" rgba="1 1 0 1"/>
 
                 <geom name="cup_bottom" type="cylinder" pos="0 0 -0.039" size="0.039 0.004"
                       material="cup_mat" mass="0.008" contype="1" conaffinity="4"
-                      friction="0.55 0.005 0.0001" solref="0.008 0.95"/>
+                      friction="0.55 0.005 0.0001" solref="0.008 0.70"/>
 
                 <!-- 16 outward-flared wall segments (8 mm thick) forming a watertight hollow cup -->
                 <geom name="cup_w00" class="cup_wall" pos=" 0.04300  0.00000 0" quat=" 0.99786  0.00000  0.06535 0.00000"/>
@@ -109,18 +111,18 @@
       </body>
     </body>
 
-    <!-- Weighted high-contrast ball (2.8 cm diameter, 25 g) hanging 25 cm below cup anchor -->
-    <body name="ball" pos="0.318 0.0 0.636">
+    <!-- Bouncy rubber ball (2.9 cm diameter, 15 g) hanging 32 cm below cup center (27.7 cm string) -->
+    <body name="ball" pos="0.202 0.0 0.679">
       <freejoint name="ball_freejoint"/>
-      <geom name="ball_geom" type="sphere" size="0.014" mass="0.025" material="ball_mat"
-            contype="4" conaffinity="3" friction="0.50 0.005 0.0001" solref="0.008 0.95"/>
+      <geom name="ball_geom" type="sphere" size="0.0145" mass="0.015" material="ball_mat"
+            contype="4" conaffinity="3" friction="0.50 0.005 0.0001" solref="0.008 0.55"/>
       <site name="string_anchor_ball" pos="0 0 0" size="0.002" rgba="1 1 0 1"/>
     </body>
   </worldbody>
 
-  <!-- Tension-only, zero-compression 25 cm string (slack when length < 0.25 m) -->
+  <!-- Tension-only, zero-compression 27.7 cm string (cup_center to ball_center = 32.0 cm) -->
   <tendon>
-    <spatial name="kendama_string" limited="true" range="0 0.25" width="0.0015"
+    <spatial name="kendama_string" limited="true" range="0 0.277" width="0.0015"
              rgba="0.92 0.92 0.92 1" damping="0.0003"
              solreflimit="0.008 1.0" solimplimit="0.95 0.99 0.001">
       <site site="string_anchor_cup"/>

@@ -33,8 +33,44 @@ ARM_GEOM_NAMES = (
     "upper_arm_link",
     "elbow_servo",
     "forearm_link",
+    "wrist_servo",
     "wrist_mount",
 )
+
+
+def _segment_segment_dist(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray) -> float:
+    """Exact 3D Euclidean distance between closed line segments [p1, q1] and [p2, q2]."""
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+    a = float(np.dot(d1, d1))
+    e = float(np.dot(d2, d2))
+    f = float(np.dot(d2, r))
+
+    if a <= 1e-12 and e <= 1e-12:
+        return float(np.linalg.norm(r))
+    if a <= 1e-12:
+        s = 0.0
+        t = min(1.0, max(0.0, f / e))
+    else:
+        c = float(np.dot(d1, r))
+        if e <= 1e-12:
+            t = 0.0
+            s = min(1.0, max(0.0, -c / a))
+        else:
+            b = float(np.dot(d1, d2))
+            denom = a * e - b * b
+            s = min(1.0, max(0.0, (b * f - c * e) / denom)) if denom > 1e-12 else 0.0
+            t = (b * s + f) / e
+            if t < 0.0:
+                t = 0.0
+                s = min(1.0, max(0.0, -c / a))
+            elif t > 1.0:
+                t = 1.0
+                s = min(1.0, max(0.0, (b - c) / a))
+
+    diff = (p1 + d1 * s) - (p2 + d2 * t)
+    return float(math.sqrt(float(np.dot(diff, diff))))
 
 
 class SO101KendamaEnv(gym.Env):
@@ -67,7 +103,7 @@ class SO101KendamaEnv(gym.Env):
         obs_mode: str = "front_2d",
         history_len: int = 1,
         max_speed_deg_s: float = 180.0,
-        pitch_limit_deg: float = 15.0,
+        pitch_limit_deg: float = 18.0,
         render_mode: str | None = None,
         camera_name: str = "iso_cam",
         robot_id: str | None = DEFAULT_ROBOT_ID,
@@ -140,7 +176,7 @@ class SO101KendamaEnv(gym.Env):
             strict=False,
         )
         task_excursion_deg = {
-            "shoulder_pan": (-75.0, 75.0),
+            "shoulder_pan": (-55.0, 55.0),
             "shoulder_lift": (-self.pitch_limit_deg, self.pitch_limit_deg),
             "elbow_flex": (-self.pitch_limit_deg, self.pitch_limit_deg),
             "wrist_flex": (-85.0, 85.0),
@@ -215,6 +251,10 @@ class SO101KendamaEnv(gym.Env):
         self._tendon_id = mujoco.mj_name2id(
             self.model, mujoco.mjtObj.mjOBJ_TENDON, "kendama_string"
         )
+        self._base_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+        self._upper_arm_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "upper_arm")
+        self._forearm_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "forearm")
+        self._wrist_body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "wrist_body")
 
         # Store nominal physical parameters for domain randomization
         self._nom_string_len = float(self.model.tendon_range[self._tendon_id, 1])
@@ -242,6 +282,8 @@ class SO101KendamaEnv(gym.Env):
         self._obs_history: deque[np.ndarray] = deque(maxlen=self.history_len)
         self._last_ball_rel_meas = np.zeros(3, dtype=np.float64)
         self._cam_calib_bias = np.zeros(3, dtype=np.float64)
+        self._cam_fps = float(control_hz)
+        self._cam_phase = 0.0
         self._delay_steps = 0
         self._backlash_half_rad = np.zeros(3, dtype=np.float64)
         self._effective_ctrl = np.zeros(3, dtype=np.float64)
@@ -251,6 +293,7 @@ class SO101KendamaEnv(gym.Env):
         self._max_ball_rel_rim_z = -1.0
         self._touched_cup = False
         self._arm_hits = 0
+        self._tangled = False
         self._min_apex_horiz_dist = np.inf
         self._prev_height_potential = 0.0
 
@@ -274,29 +317,31 @@ class SO101KendamaEnv(gym.Env):
         self._delay_steps = 0
         self._backlash_half_rad[:] = 0.0
         self._cam_calib_bias[:] = 0.0
+        self._cam_fps = float(self.control_hz)
+        self._cam_phase = 0.0
 
         if not self.domain_rand:
             return
 
         rng = self.np_random
 
-        # 1. String length: 25 cm +/- 1.5 cm
-        string_len = float(self._nom_string_len + rng.uniform(-0.015, 0.015))
+        # 1. String length: nominal (27.7 cm -> 32 cm cup-to-ball) +/- 2.0 cm
+        string_len = float(self._nom_string_len + rng.uniform(-0.020, 0.020))
         self.model.tendon_range[self._tendon_id, 1] = string_len
 
-        # 2. Ball mass: +/- 20% (scale inertia proportionally for a solid sphere)
+        # 2. Ball mass: 15 g +/- 20-25% (scale inertia proportionally for a solid sphere)
         mass_scale = float(rng.uniform(0.80, 1.25))
         self.model.body_mass[self._ball_body_id] = self._nom_ball_mass * mass_scale
         self.model.body_inertia[self._ball_body_id] = self._nom_ball_inertia * mass_scale
 
-        # 3. Air / string damping
+        # 3. Air / string damping (wider air drag range for lighter 15 g bouncy ball)
         self.model.tendon_damping[self._tendon_id] = float(rng.uniform(0.0001, 0.0025))
-        air_damp = float(rng.uniform(0.0001, 0.0025))
+        air_damp = float(rng.uniform(0.0002, 0.0040))
         self.model.dof_damping[self._ball_qvel_adr : self._ball_qvel_adr + 3] = air_damp
 
-        # 4. Servo PD stiffness/damping variation (+/- 15%)
-        kp_scale = rng.uniform(0.85, 1.15, size=self.model.nu)
-        kv_scale = rng.uniform(0.85, 1.15, size=self.model.nu)
+        # 4. Servo PD stiffness/damping variation (+/- 20% to cover loaded STS3215 lag)
+        kp_scale = rng.uniform(0.80, 1.20, size=self.model.nu)
+        kv_scale = rng.uniform(0.80, 1.20, size=self.model.nu)
         self.model.actuator_gainprm[:, 0] = self._nom_gainprm[:, 0] * kp_scale
         self.model.actuator_biasprm[:, 1] = self._nom_biasprm[:, 1] * kp_scale
         self.model.actuator_biasprm[:, 2] = self._nom_biasprm[:, 2] * kv_scale
@@ -308,8 +353,10 @@ class SO101KendamaEnv(gym.Env):
         backlash_deg = rng.uniform(0.6, 1.3, size=3)
         self._backlash_half_rad = np.deg2rad(backlash_deg)
 
-        # 7. Constant per-episode camera calibration offset (+/- 3 mm)
+        # 7. Constant per-episode camera calibration offset (+/- 3 mm) + periodic webcam FPS (26-35 Hz)
         self._cam_calib_bias = rng.uniform(-0.003, 0.003, size=3)
+        self._cam_fps = float(rng.uniform(26.0, 35.0))
+        self._cam_phase = float(rng.uniform(0.0, 1.0))
 
     def _apply_backlash(self, target_rad: np.ndarray) -> np.ndarray:
         """Deadzone hysteresis model for gear backlash on each active joint."""
@@ -342,12 +389,21 @@ class SO101KendamaEnv(gym.Env):
         if self.domain_rand:
             rng = self.np_random
             qpos += rng.normal(0.0, 0.003, size=3)       # ~0.17 deg encoder noise
-            # 2% chance of repeating previous ball detection (missed webcam frame)
-            if self.steps > 0 and rng.random() < 0.02:
+            # Periodic camera clock (~26-35 FPS inside 50 Hz loop) + 3% occasional missed frame:
+            # realistic 1-step holds without freezing all 4 stacked history frames at once.
+            new_cam_frame = True
+            if self.steps > 0:
+                self._cam_phase += self._cam_fps / float(self.control_hz)
+                if self._cam_phase >= 1.0:
+                    self._cam_phase -= 1.0
+                    new_cam_frame = rng.random() >= 0.03
+                else:
+                    new_cam_frame = False
+            if not new_cam_frame:
                 ball_rel = self._last_ball_rel_meas.copy()
             else:
-                # Realistic ~1.5 mm sub-pixel HSV centroid jitter + per-episode calibration bias
-                ball_rel = ball_rel + self._cam_calib_bias + rng.normal(0.0, 0.0015, size=3)
+                # Realistic ~2.0 mm HSV centroid jitter + per-episode calibration bias
+                ball_rel = ball_rel + self._cam_calib_bias + rng.normal(0.0, 0.0020, size=3)
 
         self._last_ball_rel_meas = ball_rel.copy()
         prev_act = self._prev_action.astype(np.float64)
@@ -400,6 +456,27 @@ class SO101KendamaEnv(gym.Env):
             ):
                 return True
         return False
+
+    def _string_arm_clearance(self) -> tuple[float, bool]:
+        """Minimum 3D clearance (m) between string segment (anchor->ball) and arm links.
+
+        MuJoCo spatial tendons do not collide with arm geoms, so checking explicit
+        segment-to-segment clearance prevents sim policies from ghosting the string
+        through the forearm, upper arm, or pedestal.
+        """
+        anchor = self.data.site_xpos[self._anchor_cup_site_id]
+        ball = self.data.xpos[self._ball_body_id]
+        p_base = self.data.xpos[self._base_body_id]
+        p_ped_bot = np.array([p_base[0], p_base[1], p_base[2] - 0.35], dtype=np.float64)
+        p_up = self.data.xpos[self._upper_arm_body_id]
+        p_fo = self.data.xpos[self._forearm_body_id]
+        p_wr = self.data.xpos[self._wrist_body_id]
+
+        c_forearm = _segment_segment_dist(anchor, ball, p_fo, p_wr) - 0.028
+        c_upper = _segment_segment_dist(anchor, ball, p_up, p_fo) - 0.028
+        c_ped = _segment_segment_dist(anchor, ball, p_ped_bot, p_up) - 0.052
+        min_clear = min(c_forearm, c_upper, c_ped)
+        return min_clear, (min_clear <= 0.0)
 
     def _is_ball_in_cup(
         self, cup_center: np.ndarray, ball_pos: np.ndarray, ball_vel: np.ndarray
@@ -478,12 +555,21 @@ class SO101KendamaEnv(gym.Env):
         else:
             self._catch_steps = 0
 
-        # 4. Discourage arm/pedestal collisions and overhead helicoptering
+        # 4. Prevent arm/pedestal collisions, string-arm tangles, and overhead helicoptering.
+        #    Smooth repulsive buffer within 2.5 cm of tangle, plus hard termination on contact/wrap
+        #    so PPO cannot ghost the string through the forearm to collect +200.
         arm_contact = self._has_ball_arm_contact()
+        str_clearance, string_tangled = self._string_arm_clearance()
         arm_hit_penalty = 0.0
-        if arm_contact:
-            self._arm_hits += 1
-            arm_hit_penalty = -1.5
+        tangled = False
+        if not in_cup and self.steps > 2:
+            if arm_contact or string_tangled:
+                self._arm_hits += 1
+                self._tangled = True
+                tangled = True
+                arm_hit_penalty = -12.0
+            elif str_clearance < 0.025:
+                arm_hit_penalty = -0.30 * (0.025 - str_clearance) / 0.025
 
         whip_penalty = 0.0
         if rel_rim_z > 0.14:
@@ -491,13 +577,20 @@ class SO101KendamaEnv(gym.Env):
         if ball_speed > 2.4:
             whip_penalty -= 0.05 * (ball_speed - 2.4) ** 2
 
-        # 5. Gentle single-camera joint preference (never penalizes natural centrifugal arc
-        #    of shoulder_pan; only nudges shoulder_pan as primary pump in front_2d).
+        # 5. Single-camera planar discipline: in front_2d the policy cannot observe ball_rel_x
+        #    (depth), so penalize aggressive lift/elbow whipping and unobservable X-depth drift
+        #    so the ball stays centered in the observable Y-Z plane instead of missing fore/aft.
         in_plane_penalty = 0.0
         if self.obs_mode == "front_2d":
-            in_plane_penalty = -0.003 * float(action[1] ** 2 + action[2] ** 2)
+            rel_x = abs(float(ball_pos[0] - cup_center[0]))
+            in_plane_penalty = -0.012 * float(action[1] ** 2 + action[2] ** 2)
+            if not in_cup:
+                in_plane_penalty -= 0.03 * max(0.0, rel_x - 0.015)
         elif self.obs_mode == "side_2d":
-            in_plane_penalty = -0.003 * float(action[0] ** 2)
+            rel_y = abs(float(ball_pos[1] - cup_center[1]))
+            in_plane_penalty = -0.012 * float(action[0] ** 2)
+            if not in_cup:
+                in_plane_penalty -= 0.03 * max(0.0, rel_y - 0.015)
 
         # 6. Light smoothness & servo-friendly regularization (small enough that
         #    even early exploration beats standing still; resonant pumping strongly dominates).
@@ -525,6 +618,7 @@ class SO101KendamaEnv(gym.Env):
 
         info = {
             "caught": caught,
+            "tangled": tangled,
             "in_cup": in_cup,
             "catch_steps": self._catch_steps,
             "ball_rel_rim_z": rel_rim_z,
@@ -533,12 +627,15 @@ class SO101KendamaEnv(gym.Env):
             "min_apex_horiz_dist": self._min_apex_horiz_dist,
             "touched_cup": self._touched_cup,
             "arm_hits": self._arm_hits,
+            "string_clearance_m": str_clearance,
         }
-        return float(reward), caught, info
+        return float(reward), caught, tangled, info
 
     def _classify_failure(self, caught: bool) -> str:
         if caught:
             return "catch"
+        if self._tangled:
+            return "arm_tangle"
         if self._max_ball_rel_rim_z < -0.01:
             return "short_of_rim"
         if self._touched_cup:
@@ -598,6 +695,7 @@ class SO101KendamaEnv(gym.Env):
         self._max_ball_rel_rim_z = -1.0
         self._touched_cup = False
         self._arm_hits = 0
+        self._tangled = False
         self._min_apex_horiz_dist = np.inf
         self._prev_height_potential = 0.0
 
@@ -648,11 +746,11 @@ class SO101KendamaEnv(gym.Env):
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)
 
-        reward, caught, info = self._compute_reward(act)
+        reward, caught, tangled, info = self._compute_reward(act)
         self._prev_action = act.copy()
         obs = self._get_obs()
 
-        terminated = caught
+        terminated = caught or tangled
         truncated = self.steps >= self.max_steps
         if terminated or truncated:
             info["outcome"] = self._classify_failure(caught)

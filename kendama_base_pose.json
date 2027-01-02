@@ -1,10 +1,10 @@
 {
   "kendama_home": {
-    "shoulder_pan.pos": 3.5164835164835173,
-    "shoulder_lift.pos": -29.846153846153847,
-    "elbow_flex.pos": -20.87912087912088,
-    "wrist_flex.pos": 62.857142857142854,
-    "wrist_roll.pos": 92.26373626373628,
+    "shoulder_pan.pos": 3.1648351648351647,
+    "shoulder_lift.pos": -28.087912087912088,
+    "elbow_flex.pos": -20.703296703296704,
+    "wrist_flex.pos": 62.945054945054935,
+    "wrist_roll.pos": 92.61538461538463,
     "gripper.pos": 27.69019876627828
   }
 }

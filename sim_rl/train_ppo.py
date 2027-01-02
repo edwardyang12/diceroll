@@ -397,8 +397,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pitch-limit-deg",
         type=float,
-        default=15.0,
-        help="Relative excursion cap (+/- deg) for shoulder_lift & elbow_flex (15 deg forces shoulder_pan pumping)",
+        default=18.0,
+        help="Relative excursion cap (+/- deg) for shoulder_lift & elbow_flex (18 deg prevents unobservable X-depth whipping in front_2d)",
     )
 
     parser.add_argument("--total-timesteps", type=int, default=2_000_000)
